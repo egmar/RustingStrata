@@ -272,6 +272,13 @@ struct Engine {
     /// Minimum spacing between context checkpoints, in tokens (`--ctx-checkpoints`).
     #[arg(long, default_value_t = rusting_strata::gpu_model::CK_STEP, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
     checkpoint_min_step: usize,
+    /// Keep the QSA layers' KV cache in host RAM instead of VRAM (qwen4exp on Vulkan): a context beyond VRAM, with
+    /// decode slower until the block cache lands. `off` (default) keeps the VRAM cache.
+    #[arg(long, default_value = "off", value_parser = ["off", "ram"])]
+    kv_offload: String,
+    /// Cap on host RAM for `--kv-offload ram`, in MB. 0 sizes it from `--ctx` and checks the RAM available.
+    #[arg(long, default_value_t = 0)]
+    kv_host_ram: usize,
     /// GGUF LoRA adapter(s) to apply at runtime as "path:scale" (repeatable; CPU and GPU).
     #[arg(long, value_name = "PATH:SCALE", action = clap::ArgAction::Append)]
     lora: Vec<String>,
@@ -1395,6 +1402,7 @@ impl Engine {
         if !fast_cpu && let Some(n) = threads { global_pool(n); }
         let aux_heads = m.cfg.n_nextn.max(usize::from(m.cfg.dflash.is_some() || m.draft_model.is_some()));
         let Some(bk) = bk else {
+            anyhow::ensure!(self.kv_offload == "off", "--kv-offload ram needs a GPU backend (Vulkan)");
             #[cfg(feature = "cvec")]
             if let Some(host) = m.cvec_host() {
                 say!("control vector: {} ({})", host.summary, if host.default_on { "on" } else { "off" });
@@ -1451,6 +1459,25 @@ impl Engine {
             anyhow::ensure!(self.prompt_cache.is_none(), "--prompt-cache does not work with --rpc");
             self.rpc_load(m, &bk, k)?
         };
+        let opts = rusting_strata::gpu_model::LoadOpts {
+            kv_offload: self.kv_offload == "ram",
+            kv_host_ram: self.kv_host_ram << 20,
+            kv_vram_tokens: 0,
+        };
+        // Refuse before a weight is uploaded, and without the generic "VRAM ran out" hint.
+        if opts.kv_offload {
+            anyhow::ensure!(self.rpc.is_empty(), "--kv-offload ram does not work with --rpc");
+            anyhow::ensure!(self.parallel <= 1, "--kv-offload ram: one slot for now (a request at a time; --parallel comes with the cache phase)");
+            anyhow::ensure!(rusting_strata::gpu_model::qsa_model(m), "--kv-offload ram: needs a QSA model (qwen4exp with indexer tensors)");
+            anyhow::ensure!(bk.len() == 1 && bk[0].host_kv(), "--kv-offload ram: the {} backend has no host KV memory (Vulkan for now)", bk[0].name());
+            let bytes = rusting_strata::gpu_model::kv_offload_bytes(m, bk[0].as_ref(), self.ctx);
+            if self.kv_host_ram > 0 {
+                anyhow::ensure!(bytes <= self.kv_host_ram << 20, "--kv-offload ram needs {} MB of host RAM at --ctx {}, over --kv-host-ram {} MB; lower --ctx or --kv q8/q4, or raise --kv-host-ram", bytes >> 20, self.ctx, self.kv_host_ram);
+            }
+            if let Some(avail) = memory::available_ram() {
+                anyhow::ensure!(bytes as u64 <= avail, "--kv-offload ram needs {} MB of host RAM at --ctx {}, only {} MB is available; lower --ctx or --kv", bytes >> 20, self.ctx, avail >> 20);
+            }
+        }
         let mut auto = auto_given.then(|| (auto_min_chunk(self.ctx), auto_max_chunk().max(auto_min_chunk(self.ctx))));
         let stream_cfg = if self.resident_layers.is_some() {
             self.resolve_stream_load_config(&v, &bk)?
@@ -1462,24 +1489,12 @@ impl Engine {
             self.load_streaming(m, bk.take().unwrap(), margins[0], k, res, stream_cfg.unwrap_or_default())?
         } else {
             loop {
-                match GpuModel::load_split_from(m, bk.take().unwrap(), self.ctx, self.chunk(), &margins, split.as_deref(), k, ns, auto, start) {
-                    // The prefill scratch grows with the chunk: when the default or calibrated chunk runs VRAM out or
-                    // leaves it under the margin, halve it (down to 512) and load again on freshly opened devices.
-                    Err(e) if auto_chunk && vram_short(&e) => {
-                        let mut retried = false;
-                        if let Some((min, max)) = auto.as_mut() {
-                            let next = ((*max / 2) / 256 * 256).max(*min);
-                            if next < *max {
-                                say!("prefill buffer for {max} tokens leaves too little VRAM, loading again with {next} (STRATA_CHUNK_MAX bounds it): {e:#}");
-                                *max = next;
-                                retried = true;
-                            }
-                        }
-                        if !retried && self.load_chunk(m, ns) > 512 {
-                            let half = self.load_chunk(m, ns) / 2;
-                            say!("prefill chunk {} leaves too little VRAM, loading again with {half} (--chunk sets it)", self.load_chunk(m, ns));
-                            self.chunk = Some(ChunkArg::Fixed(half));
-                            auto = None;
+                let loaded = if remotes.is_empty() {
+                    GpuModel::load_split_auto_opts(m, bk.take().unwrap(), self.ctx, self.chunk(), &margins, split.as_deref(), k, ns, auto, opts)
+                } else {
+                    GpuModel::load_split_from(m, bk.take().unwrap(), self.ctx, self.chunk(), &margins, split.as_deref(), k, ns, auto, start)
+                };
+                match loaded {
                             retried = true;
                         }
                         if !retried { break Err(e).context(LOAD_HINT)? }

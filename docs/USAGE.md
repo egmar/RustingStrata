@@ -210,6 +210,8 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 | `--ram-margin MB`, `--max-ram MB` | 512, 0 | Host RAM left free, or an absolute cap. See [LORA.md](LORA.md). |
 | `--cache-ram MB` | 4096 | Host memory for parked conversations. See [Prompt caching](#prompt-caching). |
 | `--ctx-checkpoints N`, `--checkpoint-min-step N` | 8, 4096 | Saves the state every N tokens while a prompt is prefilled, at most `--ctx-checkpoints` per slot (GPU, models with recurrent layers), so a request that keeps only an earlier part of the prompt starts from there. See [Prompt caching](#prompt-caching). |
+| `--kv-offload {off,ram}` | `off` | Qwen4/QSA on Vulkan: the QSA layers' K/V in host RAM, so `--ctx` can pass what VRAM holds. See [KV offload](#kv-offload-qsa). |
+| `--kv-host-ram MB` | 0 | Cap on host RAM for `--kv-offload ram`; 0 sizes it from `--ctx` and checks the RAM available. |
 | `--arena` | off | Reads the model into RAM at load instead of mapping it, if it fits with 6 GB to spare. On a discrete Vulkan card the experts of a main-engine MoE that is not all in VRAM (Qwen4, Qwen3.6 and the like, not the [models outside it](#models-outside-the-main-engine)) then move to host memory the GPU copies from directly. That memory stays taken while the model is loaded; on RADV the GTT size limits it, half of the RAM by default (`ttm.pages_limit`), and experts without room stay where they were. NemoChonk on Vulkan: [the experts alone](MODELS.md#vulkan-execution). On HIP, main-engine MoE models [hold expert pages in the mapped file](HIP.md#experts-outside-vram). |
 | `--tail-skip R` | 0 (off) | Skips low-ranked experts outside VRAM. Faster decode, other answers. |
 
@@ -335,6 +337,20 @@ prefill kernels exist on Vulkan, HIP and CUDA). On an RX 9070
 XT (gfx1201), prefill beats the Vulkan backend at 64K and 128K contexts by +17–55% and +40–56%
 respectively, and a long-running serve decodes 51% faster than the stock path. The mechanism, the
 fallbacks, what is not paged and every measured number: [KV_STREAM.md](KV_STREAM.md).
+
+### KV offload (QSA)
+
+`--kv-offload ram` keeps the QSA layers' K/V in host RAM instead of VRAM. Qwen4's sparse attention reads only the
+blocks the indexer selects, so the K/V does not have to be resident, and the context is limited by host RAM rather
+than VRAM. The indexer pool stays in VRAM and still grows with `--ctx`.
+
+- Qwen4 (`qwen4exp`) on Vulkan only for now; one slot and one GPU. It is refused on dense models and with
+  `STRATA_KV_HOST`.
+- `--kv q8` is recommended: at 1M context ten QSA layers take about 11 GB of host RAM with q8, 21 GB with f16.
+- Prefill reads the host cache over PCIe and is slower than the in-VRAM cache. Decode is slower too until the
+  selected-block cache lands; output is unchanged (the same values are read, only from host memory).
+- `--cache-ram` parking copies the K/V into ordinary host memory, so long contexts will not park until that is
+  reworked; set `--cache-ram 0` if the duplicate memory matters.
 
 ### Sampling
 

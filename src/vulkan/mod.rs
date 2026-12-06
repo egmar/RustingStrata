@@ -1822,7 +1822,7 @@ impl Vk {
         let mut st = self.0.st();
         st.bufs.insert(addr, (buf, bytes, heap));
         let mut ptr = std::ptr::null_mut();
-        if host {
+        if map {
             ptr = unsafe { self.0.dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }?.cast::<u8>();
             if home {
                 owner.host = ptr as usize;
@@ -2234,8 +2234,21 @@ impl Backend for Vk {
     /// GPU kernels read over PCIe, so the VRAM it would take is free for experts. There is no CPU decode attention
     /// here (`attn_host` keeps the default): decode runs the usual GPU kernels on the host-backed buffers, which
     /// costs PCIe reads per attended row — little for sparse-attention layers, the whole cache for dense ones.
-    /// Unlike `alloc` this takes no margin check: host memory is not VRAM.
-    fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { Ok(self.buf(bytes, HOST)?.0) }
+    /// `mem_type_ok` refuses DEVICE_LOCAL memory for HOST wants on a discrete card, so a ReBAR/SAM aperture cannot
+    /// take it; no margin check: host memory is not VRAM.
+    fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> {
+        let p = unsafe { self.0.instance.get_physical_device_properties(self.0.pd) };
+        // VK_KHR_maintenance3 moved the per-allocation limit out of the base limits.
+        let mut m3 = vk::PhysicalDeviceMaintenance3Properties::default();
+        unsafe { self.0.instance.get_physical_device_properties2(self.0.pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut m3)) };
+        let max = m3.max_memory_allocation_size as usize;
+        anyhow::ensure!(bytes <= max, "alloc_host: {bytes} bytes exceed the device's max memory allocation size ({max})");
+        let max = p.limits.max_storage_buffer_range as usize;
+        anyhow::ensure!(bytes <= max, "alloc_host: {bytes} bytes exceed the device's max storage buffer range ({max})");
+        let b = self.buf(bytes, HOST)?.0;
+        Ok(b)
+    }
+    fn host_kv(&self) -> bool { !self.0.igpu }
 
     /// Cached host memory only (`HOST[0]`): the CPU experts read it too. None on an iGPU, whose device memory is that
     /// RAM already, and when the heap's budget would keep less than 1 GiB for the driver's own host allocations.
