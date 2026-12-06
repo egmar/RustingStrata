@@ -274,8 +274,11 @@ blocks they wrote, so the next decode refills them.
 - Qwen4 (`qwen4exp`) on Vulkan only for now; one slot and one GPU. It is refused on dense models and with
   `STRATA_KV_HOST`.
 - `--kv q8` is recommended: at 1M context ten QSA layers take about 11 GB of host RAM with q8, 21 GB with f16.
-- `ram` reads every selected cell over PCIe and is slower; `cache` is the fast path. Output is unchanged in both
-  (the same values are read, only from another memory).
+- `ram` reads every selected cell over PCIe and is slower. On an RX 7900 XTX at 16K (Qwen4-35B-A3B IQ4_XS, q8,
+  64-token decode) in-VRAM decodes 133.8 tok/s, `ram` 118.9 and `cache` 114.1. The block cache hits 96.3%, but on
+  this card the gather costs about what the host reads it saves, so `ram` is the recommended mode for now; `cache`
+  may win where PCIe reads are relatively more expensive. Output is unchanged in both modes (the same values are
+  read, only from another memory).
 - `--cache-ram` parking copies the K/V into ordinary host memory, so long contexts will not park until that is
   reworked; set `--cache-ram 0` if the duplicate memory matters.
 
