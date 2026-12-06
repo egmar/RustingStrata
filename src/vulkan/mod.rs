@@ -330,8 +330,9 @@ struct State {
     /// submitted, so `htod` knows when `cur` holds nothing but its own copies.
     ops: usize,
     copied: (usize, usize),
-    /// Live buffers by start address: (buffer, bytes).
-    bufs: BTreeMap<u64, (vk::Buffer, usize)>,
+    /// Live buffers by start address: (buffer, bytes, host RAM). Host buffers (`alloc_host`) are not subtracted
+    /// from the device heap in `mem_info`'s fallback.
+    bufs: BTreeMap<u64, (vk::Buffer, usize, bool)>,
     /// Host-mapped words: the error that `moe_combine` sets when it gives up waiting for the CPU worker, then the
     /// polls the combines spent waiting since the last wait here (see mb_wait.glsl). Buffer, memory, host pointer,
     /// device address.
@@ -702,6 +703,12 @@ impl Inner {
     /// A buffer usable by kernels (device address) and copies, of at least `bytes`, in the first memory of `wants`
     /// (`DEVICE`, `HOST` or `BAR`) there is.
     fn buffer(&self, bytes: usize, wants: &[vk::MemoryPropertyFlags]) -> anyhow::Result<(vk::Buffer, vk::DeviceMemory)> {
+        self.buffer_ex(bytes, wants, false)
+    }
+
+    /// `buffer`, skipping `DEVICE_LOCAL` memory when `host` is set: a ReBAR/SAM card reports memory types that are
+    /// both device-local and host-visible, and host KV must not land in the VRAM aperture.
+    fn buffer_ex(&self, bytes: usize, wants: &[vk::MemoryPropertyFlags], _host: bool) -> anyhow::Result<(vk::Buffer, vk::DeviceMemory)> {
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC
             | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
             | if self.cr.is_some() { vk::BufferUsageFlags::CONDITIONAL_RENDERING_EXT } else { vk::BufferUsageFlags::empty() };
@@ -1093,14 +1100,19 @@ impl Vk {
 
     /// A zeroed buffer of `bytes` in memory `wants`; unless `DEVICE`, mapped, with its host pointer.
     fn buf(&self, bytes: usize, wants: &[vk::MemoryPropertyFlags]) -> anyhow::Result<(Buf, *mut u8)> {
-        let (buf, mem) = self.0.buffer(bytes, wants)?;
-        let host = wants != DEVICE;
+        self.buf_ex(bytes, wants, false)
+    }
+
+    /// `buf`, with `host` refusing `DEVICE_LOCAL` memory (`alloc_host`: system RAM, never the VRAM aperture).
+    fn buf_ex(&self, bytes: usize, wants: &[vk::MemoryPropertyFlags], host_ram: bool) -> anyhow::Result<(Buf, *mut u8)> {
+        let (buf, mem) = self.0.buffer_ex(bytes, wants, host_ram)?;
+        let map = wants != DEVICE;
         let addr = unsafe { self.0.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
-        let owner = Mem { vk: self.0.clone(), buf, mem, addr, device_bytes: if host { 0 } else { bytes } };
+        let owner = Mem { vk: self.0.clone(), buf, mem, addr, device_bytes: if host_ram { 0 } else { bytes } };
         let mut st = self.0.st();
-        st.bufs.insert(addr, (buf, bytes));
+        st.bufs.insert(addr, (buf, bytes, host_ram));
         let mut ptr = std::ptr::null_mut();
-        if host {
+        if map {
             ptr = unsafe { self.0.dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }?.cast::<u8>();
             unsafe { ptr.write_bytes(0, bytes) };
         } else {
@@ -1117,7 +1129,7 @@ impl Vk {
 impl State {
     /// The buffer holding `bytes` from device address `addr`, and the offset of `addr` in it.
     fn find(&self, addr: u64, bytes: usize) -> anyhow::Result<(vk::Buffer, u64)> {
-        let (&a, &(b, len)) = self.bufs.range(..=addr).next_back().with_context(|| format!("{addr:#x} is not a device buffer"))?;
+        let (&a, &(b, len, _)) = self.bufs.range(..=addr).next_back().with_context(|| format!("{addr:#x} is not a device buffer"))?;
         ensure!(addr - a + bytes as u64 <= len as u64, "{bytes} bytes at {addr:#x} pass the end of its buffer");
         Ok((b, addr - a))
     }
@@ -1287,8 +1299,21 @@ impl Backend for Vk {
     /// GPU kernels read over PCIe, so the VRAM it would take is free for experts. There is no CPU decode attention
     /// here (`attn_host` keeps the default): decode runs the usual GPU kernels on the host-backed buffers, which
     /// costs PCIe reads per attended row — little for sparse-attention layers, the whole cache for dense ones.
-    /// Unlike `alloc` this takes no margin check: host memory is not VRAM.
-    fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { Ok(self.buf(bytes, HOST)?.0) }
+    /// `buffer_ex` refuses DEVICE_LOCAL memory, so a ReBAR/SAM aperture cannot take it; no margin check: host memory
+    /// is not VRAM.
+    fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> {
+        let p = unsafe { self.0.instance.get_physical_device_properties(self.0.pd) };
+        // VK_KHR_maintenance3 moved the per-allocation limit out of the base limits.
+        let mut m3 = vk::PhysicalDeviceMaintenance3Properties::default();
+        unsafe { self.0.instance.get_physical_device_properties2(self.0.pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut m3)) };
+        let max = m3.max_memory_allocation_size as usize;
+        anyhow::ensure!(bytes <= max, "alloc_host: {bytes} bytes exceed the device's max memory allocation size ({max})");
+        let max = p.limits.max_storage_buffer_range as usize;
+        anyhow::ensure!(bytes <= max, "alloc_host: {bytes} bytes exceed the device's max storage buffer range ({max})");
+        let b = self.buf_ex(bytes, HOST, true)?.0;
+        Ok(b)
+    }
+    fn host_kv(&self) -> bool { !self.0.igpu }
 
     fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
         ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());
@@ -1410,7 +1435,7 @@ impl Backend for Vk {
         anyhow::ensure!(!heaps.is_empty(), "no device-local heap");
         let total: usize = heaps.iter().map(|&h| m.memory_heaps[h].size as usize).fold(0usize, usize::saturating_add);
         let free = if !self.0.budget {
-            total.saturating_sub(self.0.st().bufs.values().map(|b| b.1).sum())
+            total.saturating_sub(self.0.st().bufs.values().filter(|(_, _, host)| !host).map(|(_, b, _)| b).sum())
         } else {
             let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
             let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
