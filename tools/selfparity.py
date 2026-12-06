@@ -1,15 +1,30 @@
-# Usage: python -I tools/selfparity.py  (needs llama-server on port 8199, ~1 h with --n-cpu-moe 20)
+# Usage: python -I tools/selfparity.py [--ref target/parity-ref.json] [--alt target/llama-batch-argmax.json]
+# (needs llama-server on port 8199; a few minutes on a GPU, ~1 h with --n-cpu-moe 20)
 # llama.cpp against itself: argmax at every continuation position with the context run as one prompt batch
-# (cache_prompt off), versus the token-by-token reference in target/parity-ref.json. Also vs strata GPU runs.
+# (cache_prompt off), versus the token-by-token reference. The parity gate counts a token matching either mode.
+import argparse
 import glob
 import json
 import pathlib
+import sys
 import urllib.error
 import urllib.request
 
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except AttributeError:
+    pass
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--ref", default="target/parity-ref.json")
+ap.add_argument("--alt", default="target/llama-batch-argmax.json")
+ap.add_argument("--limit", type=int, default=20)
+ap.add_argument("--n", type=int, default=32)
+a = ap.parse_args()
+
 root = pathlib.Path(__file__).resolve().parent.parent
-prompts = json.load(open(root / "tools/prompts.json"))[:20]
-ref = json.load(open(root / "target/parity-ref.json"))
+prompts = json.load(open(root / "tools/prompts.json", encoding="utf-8"))[: a.limit]
+ref = json.load(open(root / a.ref, encoding="utf-8"))
 
 
 def post(body):
@@ -23,7 +38,7 @@ def post(body):
 
 batch = []
 for i, p in enumerate(prompts):
-    ids, cont = ref[p]["ids"], ref[p]["cont"][:32]
+    ids, cont = ref[p]["ids"], ref[p]["cont"][: a.n]
     row = []
     for j in range(len(cont)):
         try:
@@ -44,7 +59,7 @@ for i, p in enumerate(prompts):
             row.append(-1)
     batch.append(row)
     print(i, sum(a == b for a, b in zip(row, cont)), "/", len(cont), flush=True)
-json.dump(batch, open(root / "target/llama-batch-argmax.json", "w"))
+json.dump(batch, open(root / a.alt, "w", encoding="utf-8"))
 tot = sum(x >= 0 for r in batch for x in r)
 print("positions llama-server refused:", sum(x < 0 for r in batch for x in r))
 print(
@@ -59,7 +74,7 @@ print(
     tot,
 )
 for f in sorted(glob.glob(str(root / "target/parity-result-gpu-*-r*.json"))):
-    rows = json.load(open(f))["rows"]
+    rows = json.load(open(f, encoding="utf-8"))["rows"]
     print(
         pathlib.Path(f).name,
         "vs llama batch:",
