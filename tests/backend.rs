@@ -355,6 +355,43 @@ fn gemm_speed() {
     }
 }
 
+/// GEMV read bandwidth by quant type at Qwen4's decode shapes (`--ignored`): how close each kernel gets to the
+/// card's memory roof, which is what the RDNA3 matvec work targets. Data is synthetic; only the byte count matters.
+#[test]
+#[ignore]
+fn gemv_types_speed() {
+    use rusting_strata::quant::GgmlType;
+    let shapes = [(8192usize, 2048usize), (4096, 2048), (2048, 512), (8192, 256), (248320, 2048)];
+    let backends = common::backends();
+    for ty in [GgmlType::Q8_0, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::IQ4XS] {
+        for (rows, cols) in shapes {
+            let mut data = vec![0u8; ty.row_bytes(cols as u64) * rows];
+            for b in data.chunks_mut(ty.block_bytes()) {
+                if b.len() >= 2 { b[0] = 0; b[1] = 0x20; }  // a small f16 scale; the rest as coded
+            }
+            let t = rusting_strata::weights::Tensor { ty, cols, rows, data: &data, scale: 1.0 };
+            for (bk, g) in &backends {
+                let w = g.upload(&t).unwrap();
+                let x = common::up(g.as_ref(), &vec![0.01f32; cols]);
+                let y = g.zeros::<f32>(rows).unwrap();
+                // Pre-quantize x once, as the model's projections do (Vulkan always does; HIP re-quantizes per
+                // block when xq is 0, which hides the dequant cost behind that work).
+                let xq = g.zeros::<u8>(cols + cols / 8).unwrap();
+                g.quant_xq(x.addr(), cols, cols, 1, xq.addr()).unwrap();
+                let run = || g.gemvq(&w, x.addr(), cols, xq.addr(), y.addr(), rows, 1).unwrap();
+                for _ in 0..8 { run(); }
+                g.sync().unwrap();
+                let it = if rows > 100_000 { 10 } else { 60 };
+                let t0 = std::time::Instant::now();
+                for _ in 0..it { run(); }
+                g.sync().unwrap();
+                let us = t0.elapsed().as_secs_f64() * 1e6 / it as f64;
+                println!("gemv_types {bk:6} {:6} {rows:6}x{cols}: {us:8.1} us, {:5.0} GB/s", ty.name(), data.len() as f64 / us / 1e3);
+            }
+        }
+    }
+}
+
 /// One DeltaNet state update (`deltanet_seq`, t = 1) at Qwen4's shape (`--ignored`): the state is read and written
 /// whole, the same work the decode path does for 30 layers a token.
 #[test]

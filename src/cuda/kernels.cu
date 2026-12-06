@@ -915,6 +915,34 @@ template <> struct QS<22> : QI<22> {
         lo = apply_signs((u32)g, sg & 15); hi = apply_signs((u32)(g >> 32), sg >> 4);
     }
 };
+// IQ4_XS: the 16 kvalues as 256 byte-pair entries in shared memory (the Vulkan shader's s_iq4), so a lane's 8
+// values are one table entry per two nibbles instead of the six `v_perm`s iq4nl_lut needs; the HIP GEMV is
+// instruction-bound here (Vulkan runs this type ~2x faster than the register path). CUDA keeps the register LUT
+// until it is measured there.
+#if STRATA_HIP
+__shared__ u32 s_iq4nl[256];
+template <> struct QS<23> : QI<23> {
+    static constexpr bool SH = true;
+    __device__ static void load() {
+        int2 a = iq4nl_lut(0x76543210u), b = iq4nl_lut(0xFEDCBA98u);
+        // lut16 splits the 8 values of 4 bytes by nibble parity: .x is the even nibbles (0, 2, 4, 6), .y the odd
+        // ones (1, 3, 5, 7); the second call holds 8..15. value(n) is byte n/2 of the word for parity n & 1.
+        u32 v[4] = {(u32)a.x, (u32)a.y, (u32)b.x, (u32)b.y};
+        auto val = [&](int n) -> u32 { u32 w = v[2 * (n >> 3) + (n & 1)]; return (w >> (8 * ((n >> 1) & 3))) & 0xFF; };
+        for (int i = threadIdx.x; i < 256; i += blockDim.x) s_iq4nl[i] = val(i & 15) | (val(i >> 4) << 8);
+        __syncthreads();
+    }
+    __device__ static void get(const u8* b, int sub, int& lo, int& hi, float& d, float& m) {
+        int ib = sub >> 2, r = (sub & 3) * 8;
+        uint2 hd = *(const uint2*)b, w = *(const uint2*)(b + 8 + 16 * ib + (r & 15));
+        int ls = ((hd.y >> (4 * ib)) & 0xF) | (((hd.x >> (16 + 2 * ib)) & 3) << 4);
+        d = h2f((u16)hd.x) * (float)(ls - 32);
+        u32 sh = (sub & 3) < 2 ? 0 : 4, a = (w.x >> sh) & 0x0F0F0F0Fu, c = (w.y >> sh) & 0x0F0F0F0Fu;
+        lo = (int)(s_iq4nl[(a & 15) | ((a >> 4) & 0xF0)] | (s_iq4nl[((a >> 16) & 15) | ((a >> 20) & 0xF0)] << 16));
+        hi = (int)(s_iq4nl[(c & 15) | ((c >> 4) & 0xF0)] | (s_iq4nl[((c >> 16) & 15) | ((c >> 20) & 0xF0)] << 16));
+    }
+};
+#endif
 
 #if GEMV_LOADW
 // M2-T5 candidate (`STRATA_GEMV_LOADW=1`): the Q4_K GEMV reads its 16-byte header/scale block as one vector load,
