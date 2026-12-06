@@ -1059,16 +1059,15 @@ impl Engine {
         };
         // Refuse before a weight is uploaded, and without the generic "VRAM ran out" hint.
         if opts.kv_offload {
-            anyhow::ensure!(self.rpc.is_empty(), "--kv-offload ram does not work with --rpc");
-            anyhow::ensure!(self.parallel <= 1, "--kv-offload ram: one slot for now (a request at a time; --parallel comes with the cache phase)");
+            anyhow::ensure!(self.rpc.is_empty(), "--kv-offload does not work with --rpc");
             anyhow::ensure!(rusting_strata::gpu_model::qsa_model(m), "--kv-offload ram: needs a QSA model (qwen4exp with indexer tensors)");
             anyhow::ensure!(bk.len() == 1 && bk[0].host_kv(), "--kv-offload ram: the {} backend has no host KV memory (Vulkan for now)", bk[0].name());
-            let bytes = rusting_strata::gpu_model::kv_offload_bytes(m, bk[0].as_ref(), self.ctx);
+            let bytes = rusting_strata::gpu_model::kv_offload_bytes(m, bk[0].as_ref(), self.ctx) * ns;
             if self.kv_host_ram > 0 {
-                anyhow::ensure!(bytes <= self.kv_host_ram << 20, "--kv-offload ram needs {} MB of host RAM at --ctx {}, over --kv-host-ram {} MB; lower --ctx or --kv q8/q4, or raise --kv-host-ram", bytes >> 20, self.ctx, self.kv_host_ram);
+                anyhow::ensure!(bytes <= self.kv_host_ram << 20, "--kv-offload ram needs {} MB of host RAM at --ctx {} x {ns} slot(s), over --kv-host-ram {} MB; lower --ctx, --parallel or --kv q8/q4, or raise --kv-host-ram", bytes >> 20, self.ctx, self.kv_host_ram);
             }
             if let Some(avail) = memory::available_ram() {
-                anyhow::ensure!(bytes as u64 <= avail, "--kv-offload ram needs {} MB of host RAM at --ctx {}, only {} MB is available; lower --ctx or --kv", bytes >> 20, self.ctx, avail >> 20);
+                anyhow::ensure!(bytes as u64 <= avail, "--kv-offload ram needs {} MB of host RAM at --ctx {} x {ns} slot(s), only {} MB is available; lower --ctx, --parallel or --kv", bytes >> 20, self.ctx, avail >> 20);
             }
         }
         let mut auto = auto_given.then(|| (auto_min_chunk(self.ctx), auto_max_chunk().max(auto_min_chunk(self.ctx))));
@@ -6527,6 +6526,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             };
             let options = json!({"ctx": e.ctx, "kv": e.kv, "cache_ram": e.cache_ram, "vram_margin": if e.margin_given() { json!(e.vram_margin.join(",")) } else { json!(null) }, "mtp": e.mtp, "chunk": shown_chunk, "chunk_dynamic": dynamic_on,
                 "parallel": e.parallel, "device": e.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","),
+                "kv_offload": e.kv_offload, "kv_host_ram": e.kv_host_ram, "kv_vram_tokens": e.kv_vram_tokens,
                 "auto_unload": s.idle.lock().unwrap().map_or(0, |d| d.as_secs()),
                 "gpu": e.gpu, "ctx_train": s.stats.lock().unwrap().ctx_train,
                 // The loaded model's projector and n-gram table as the page chose them ("" for the default), and the
