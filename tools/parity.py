@@ -51,10 +51,10 @@ def post(path, body):
     return json.load(urllib.request.urlopen(r))
 
 
-prompts = json.load(open(root / "tools/prompts.json"))[: a.limit]
+prompts = json.load(open(root / "tools/prompts.json", encoding="utf-8"))[: a.limit]
 if a.no_think:
     prompts = [p.replace("<think>\n\n</think>\n\n", "") for p in prompts]
-ref = json.load(open(cache)) if cache.exists() else {}
+ref = json.load(open(cache, encoding="utf-8")) if cache.exists() else {}
 for p in prompts:
     if p in ref and len(ref[p]["cont"]) >= a.n:
         continue
@@ -73,10 +73,10 @@ for p in prompts:
         },
     )
     ref[p] = {"ids": ids, "cont": r["tokens"]}
-    json.dump(ref, open(cache, "w"))
+    json.dump(ref, open(cache, "w", encoding="utf-8"))
     print("ref", len(ids), "prompt tokens ->", len(r["tokens"]), flush=True)
 
-alt = json.load(open(root / a.alt)) if (root / a.alt).exists() else None
+alt = json.load(open(root / a.alt, encoding="utf-8")) if (root / a.alt).exists() else None
 agree = either = total = 0
 rows = []
 for pi, p in enumerate(prompts[a.start :], a.start):
@@ -138,7 +138,7 @@ if alt is not None:
     print(f"EITHER LLAMA MODE {either}/{total} = {100 * either / total:.2f}% (v1 gate)")
 json.dump(
     {"rows": rows, "agree": agree, "either": either if alt else None, "total": total},
-    open(root / f"target/parity-result{'-' + a.tag if a.tag else ''}.json", "w"),
+    open(root / f"target/parity-result{'-' + a.tag if a.tag else ''}.json", "w", encoding="utf-8"),
     indent=1,
 )
 sys.exit(0 if (either if alt else agree) >= 0.99 * total else 1)
