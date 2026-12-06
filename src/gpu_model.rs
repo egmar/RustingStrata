@@ -129,6 +129,7 @@ use crate::gpu_arena::weights as arena;
 mod dense_stream;
 mod dense_stream_runtime;
 mod host_share;
+mod kv_offload;
 mod prefill;
 pub mod pf_prof;
 pub mod rpc;
@@ -1000,6 +1001,8 @@ pub struct GpuModel<'a> {
     /// `--kv-offload ram`: the QSA layers' K/V live in host RAM; `reset` leaves them alone and prefill reads them
     /// over PCIe (no staging pair).
     kv_offload: bool,
+    /// `--kv-offload cache`: a VRAM cache of the blocks the indexer selects, with the page tables.
+    offload_cache: Option<kv_offload::Cache>,
     pub gpu: Box<dyn Backend>,
     layers: Vec<Layer>,
     output_norm: Option<GpuTensor>,
@@ -1540,9 +1543,11 @@ fn kv_kind() -> (String, String) {
 pub struct LoadOpts {
     /// QSA layers' K/V in host RAM the device reads over PCIe (`--kv-offload ram`, Vulkan).
     pub kv_offload: bool,
+    /// Also keep a VRAM block cache of the selected blocks (`--kv-offload cache`).
+    pub kv_cache: bool,
     /// Cap on offloaded host K/V bytes (0 = the `--ctx` requirement; checked by the caller).
     pub kv_host_ram: usize,
-    /// Phase 2: VRAM block-cache tokens (0 = auto).
+    /// VRAM block-cache tokens (0 = auto: twice the indexer budget).
     pub kv_vram_tokens: usize,
 }
 
@@ -1840,7 +1845,8 @@ impl<'a> GpuModel<'a> {
             if fit < ns { crate::say!("--parallel {ns}: the state of {fit} slots fits in GPU memory; the other requests wait for a free slot"); }
             fit
         } else { ns };
-        let qsa_on = c.idx_top_k > 0 && (0..c.n_layer).any(|il| m.w.layer(il, "indexer.k_proj.weight").is_ok());
+        let qsa_layer = |il: usize| c.idx_top_k > 0 && il < c.n_layer && m.w.layer(il, "indexer.k_proj.weight").is_ok();
+        let qsa_on = (0..c.n_layer).any(|il| qsa_layer(il));
         if qsa_on { ensure!(c.idx_head_dim == QSA_D && c.idx_n_head == QSA_H, "QSA indexer: {} heads of {} (the GPU kernels take {QSA_H} of {QSA_D})", c.idx_n_head, c.idx_head_dim); }
         // KV offload (Phase 1): the QSA layers' K/V in host RAM, read over PCIe by the sparse attention.
         let offload = opts.kv_offload;
@@ -1971,7 +1977,7 @@ impl<'a> GpuModel<'a> {
                     } else { None },
                 }
             } else {
-                let qsa_layer = qsa_on && il < c.n_layer && m.w.layer(il, "indexer.k_proj.weight").is_ok();
+                let qsa_layer = qsa_layer(il);
                 // The MTP head's layer keeps its cache in VRAM (see `mtp_forward`): its verify rows decode on the GPU.
                 let head = il >= c.n_layer;
                 // The CPU attention runs only for a dense layer on the host: not a sparse one, no sinks and no window
@@ -2561,8 +2567,20 @@ impl<'a> GpuModel<'a> {
                 ring: (0..ns).map(per).collect::<anyhow::Result<_>>()?, saved: (0..ns).map(per).collect::<anyhow::Result<_>>()?, score: gpu.zeros::<f32>(QSA_ROWS.max(TMAX) * nbs)?,
                            sel: gpu.zeros::<i32>(sel_rows * sst)?, mask: gpu.zeros::<u32>((rows * mw).max(1))?, top, nbs, sst, mw })
         } else { None };
-        // Each slot's `save_state` copy, before the expert plan so that it leaves room for them (one slot allocates it
-        // at its first `save_state`).
+        // --kv-offload cache: a VRAM block cache per QSA layer, allocated before the expert budget so it is counted.
+        let offload_cache = if opts.kv_cache {
+            ensure!(offload, "--kv-offload cache implies ram");
+            let q = qsa.as_ref().context("--kv-offload cache: the model has no QSA layers")?;
+            ensure!(q.top + 1 <= 1024, "--kv-offload cache: {} selected blocks exceed the shader's 1024-block list", q.top + 1);
+            ensure!(!(0..c.n_layer).filter(|&il| qsa_layer(il)).any(|il| c.swa.get(il).copied().unwrap_or(false)),
+                "--kv-offload cache: sliding-window QSA layers are not supported yet");
+            let auto = 2 * (q.top + 1) + 8;
+            let want = if opts.kv_vram_tokens > 0 { (opts.kv_vram_tokens / QSA_POOL).max(q.top + 1) } else { auto };
+            Some(kv_offload::Cache::new(&*gpu, &layers, range.start, q, &step_buf, want, kv, c.head_dim)?)
+        } else { None };
+        if let Some(c) = &offload_cache {
+            crate::say!("KV block cache: {} slots a QSA layer, {:.0} MB of VRAM", c.slots(), c.bytes() as f64 / 1048576.0);
+        }
         let mut seqs: Vec<Seq> = (0..ns).map(|_| Seq { ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), ..Default::default() }).collect();
         if ns > 1 {
             for q in &mut seqs { q.saved = alloc_saved(&*gpu, &layers, true)?; }
@@ -2927,7 +2945,7 @@ impl<'a> GpuModel<'a> {
         Ok(GpuModel { m, _expert_reg: expert_reg, _held: held, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, last_head: None, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, checkpoints: vec![], parked: vec![], owner: 0, saved_owner: 0, saved_cvec: false, #[cfg(feature = "cvec")] slot_cvec: false, #[cfg(feature = "cvec")] cvec: None, cache_ram: 0, ck_max: CK_DEFAULT, ck_step: CK_STEP, ck_next: 0, slot_used: vec![0; ns], use_tick: 1, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, output_lora, output_lora_zero, output_lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
-                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_offload: offload, kv_stage, pinned_host, hand: Vec::new(), stream: dense_stream, ledger, host_kv_bytes: kv_mapped_host, paged_kv_pinned_bytes, kvrt, ptables, kv_pl,
+                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_offload: offload, offload_cache, kv_stage, pinned_host, hand: Vec::new(), stream: dense_stream, ledger, host_kv_bytes: kv_mapped_host, paged_kv_pinned_bytes, kvrt, ptables, kv_pl,
                       kv_replacements: Vec::new(), #[cfg(test)] kv_resize_fault: None,
                       kv_kind: kv_kind(), prompt_cache_dirty: false, adapter_identity: Default::default() })
     }
@@ -2996,6 +3014,7 @@ impl<'a> GpuModel<'a> {
         // stale with them (the next ubatch re-uploads each layer's before its attention reads it).
         if let Some(rt) = self.kvrt.as_mut() { rt.clear(); }
         self.pos = 0;
+        if let Some(c) = &self.offload_cache { c.clear(&*self.gpu)?; }
         self.rope_offset = 0;
         self.ple_prev = [-1, -1];
         for r in &mut self.rpc { r.send(rpc::RESET, &[])?; }
@@ -3712,6 +3731,11 @@ impl<'a> GpuModel<'a> {
 
     /// Positions the current slot's attention KV holds.
     fn kv_rows(&self) -> usize { self.kv_cap.get(self.cur).copied().unwrap_or(self.ctx) }
+
+    /// Block-cache faults of the last gather (0 without `--kv-offload cache`). Tests assert it stays zero.
+    pub fn kv_cache_faults(&self) -> anyhow::Result<usize> {
+        match &self.offload_cache { Some(c) => c.faults(&*self.gpu), None => Ok(0) }
+    }
 
     /// One decode step for each of up to `STEP_ROWS` distinct slots in one forward (each weight read once): `rows` holds
     /// (slot, token, whether to return its logits). Returns per row the greedy next token (argmax, first on ties) and
@@ -5287,6 +5311,7 @@ impl<'a> GpuModel<'a> {
             q = m.next.as_deref_mut();
         }
         self.reply_kept = false;
+        if let Some(c) = &self.offload_cache { c.clear(&*self.gpu)?; }
         self.restore_state()
     }
 
@@ -5315,6 +5340,7 @@ impl<'a> GpuModel<'a> {
         self.checkpoints = checkpoints;
         r?;
         self.reply_kept = false;
+        if let Some(c) = &self.offload_cache { c.clear(&*self.gpu)?; }
         self.restore_state_inner()
     }
 
@@ -5527,6 +5553,9 @@ impl<'a> GpuModel<'a> {
     /// resume at that layer's MoE combine (see `finish`).
     fn forward(&self, nt: usize, gq: i32, from: Option<usize>) -> anyhow::Result<()> {
         self.ensure_expert_caches_available()?;
+        // A multi-row verify (MTP/draft/ngram) writes several positions without a gather; drop their cached blocks
+        // before the next decode can read them. The range is widened inside `invalidate`.
+        if nt > 1 && let Some(c) = &self.offload_cache { c.invalidate(&*self.gpu, self.pos, nt)?; }
         // A resume keeps the marks of layers that already ran; a fresh forward starts clean.
         if from.is_none() { self.lora_applied.borrow_mut().clear(); }
         let c = &self.m.cfg;
@@ -7301,13 +7330,25 @@ impl<'a> GpuModel<'a> {
                         self.paged_table_for(pl, &attended, n_kv)?;
                         g.kv_store_paged(p("k"), p("v"), pool_k, pool_v, table, kv, nt, step, hd, page_size)?;
                     }
+                    // --kv-offload cache: gather the selected blocks into VRAM and translate `sel` in place; attention
+                    // then reads the cache. One-row decode only; prefill and multi-row verify keep the host cache.
+                    // Inactive when paged: --kv-stream and --kv-offload are mutually exclusive.
+                    let (kca, vca) = if !paged && sel != 0 && nt == 1 {
+                        match &self.offload_cache {
+                            Some(c) => match c.gather(g.as_ref(), il)? {
+                                Some(kv) => kv,
+                                None => (kc[self.cur].addr(), vc[self.cur].addr()),
+                            },
+                            None => (kc[self.cur].addr(), vc[self.cur].addr()),
+                        }
+                    } else if !paged { (kc[self.cur].addr(), vc[self.cur].addr()) } else { (0, 0) };
                     let out_gemm = vg && (nh * hd) % 64 == 0;
                     let host = sel == 0 && sink_addr == 0 && win == 0 && il < c.n_layer && crate::host_attn::on_host(il)
                         && g.attn_host(p("q"), &kc[self.cur], &vc[self.cur], if c.q_gate { p("qg") } else { 0 }, p("att"), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), nt)?;
                     let aq = if host { 0 } else if paged {
                         g.attn_decode_q_paged(p("q"), pool_k, pool_v, ring_k, ring_v, table, if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,
                             1.0 / (hd as f32).sqrt(), gq, nt, page_size, if out_gemm || dense.is_some() { 0 } else { p("attq") }, sel, sst, sink_addr, win)?
-                    } else { g.attn_decode_q(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,
+                    } else { g.attn_decode_q(p("q"), kca, vca, if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,
                                              1.0 / (hd as f32).sqrt(), gq, nt, if out_gemm || dense.is_some() { 0 } else { p("attq") }, sel, sst, sink_addr, win)? };
                     if out_gemm {
                         g.gemm_dense(o, nt, p("att"), nh * hd, p("mix"), ne, 0)?;
