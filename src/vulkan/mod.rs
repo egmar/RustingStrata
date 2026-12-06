@@ -58,6 +58,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("ink_attn_merge", include_bytes!("spv/ink_attn_merge.spv")),
     ("ink_attn_prefill", include_bytes!("spv/ink_attn_prefill.spv")),
     ("attn_sel", include_bytes!("spv/attn_sel.spv")),
+    ("kv_gather", include_bytes!("spv/kv_gather.spv")),
     ("vit_attn", include_bytes!("spv/vit_attn.spv")),
     ("vit_attn_cm", include_bytes!("spv/vit_attn_cm.spv")),
     ("vit_norm", include_bytes!("spv/vit_norm.spv")),
@@ -1812,6 +1813,20 @@ impl Backend for Vk {
         // `_win` (a sliding K/V window) is always 0 here: a QSA model on Vulkan opens none (`kv_reserve`).
         self.run("qsa_score", &[], [64, rows.div_ceil(8), 1], &[&q, &pool, &score, &step, &(r0 as i32), &(rows as u32), &(nbs as u32), &(top as u32)])?;
         self.run("qsa_select", &[], [rows, 1, 1], &[&score, &sel, &mask, &step, &(r0 as i32), &(nbs as u32), &(top as u32), &(sst as u32), &(mw as u32)])
+    }
+    fn qsa_cache(&self, meta: u64) -> anyhow::Result<bool> {
+        // The gather reads `kv_store`'s rows and `qsa_select`'s cell list; inside a graph those dispatches may be in
+        // a batch whose barrier has not been recorded yet. Order them explicitly, then order the attention after.
+        {
+            let mut st = self.0.st();
+            let cb = self.0.cb(&mut st)?;
+            self.0.barrier(cb, false);
+        }
+        self.run("kv_gather", &[], [1, 1, 1], &[&meta])?;
+        let mut st = self.0.st();
+        let cb = self.0.cb(&mut st)?;
+        self.0.barrier(cb, false);
+        Ok(true)
     }
     fn router_topk(&self, p: u64, n: usize, k: usize, extra_scale: f32, ids: u64, wts: u64, t: usize, sigmoid: bool) -> anyhow::Result<()> {
         ensure!(n <= 512 && k <= 32, "router_topk: {n} experts, top {k}");

@@ -913,9 +913,8 @@ fn split_matches_single() {
 #[test]
 fn qwen4exp_qsa_gpu_matches_cpu() {
     let _gpu = common::gpu_lock();
-    let p = std::path::Path::new("/mnt/ollama/qwen4exp/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf");
-    if !p.exists() { return }
-    let g = Gguf::open(p).unwrap();
+    let Some(p) = common::qwen4_path() else { return };
+    let g = Gguf::open(&p).unwrap();
     let mut m = Model::load(&g).unwrap();
     m.cfg.idx_top_k = 8;
     let tok = Tokenizer::from_gguf(&g).unwrap();
@@ -962,16 +961,24 @@ fn qwen4exp_qsa_offload_matches_vram() {
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let ids = tok.encode("The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. \
         Once upon a time, in a small village").unwrap();
-    let run = |gpu: &dyn rusting_strata::backend::Backend, opts: LoadOpts| -> Vec<Vec<f32>> {
+    let run = |gpu: &dyn rusting_strata::backend::Backend, opts: LoadOpts| -> (Vec<Vec<f32>>, usize) {
+        // Sequential loads share this backend; its recorded graphs refer to the previous model's buffers. The
+        // engine opens a fresh backend per model, so clear them here too.
+        gpu.graph_clear().unwrap();
         let mut gm = GpuModel::load_opts(&m, gpu.share().unwrap(), 256, 64, 512 << 20, 0, opts).unwrap();
-        ids.iter().map(|&t| gm.step(t).unwrap()).collect()
+        let logits = ids.iter().map(|&t| gm.step(t).unwrap()).collect();
+        (logits, gm.kv_cache_faults().unwrap())
     };
     for (bk, gpu) in common::backends() {
         if !gpu.host_kv() { eprintln!("SKIP: {bk} has no host KV memory"); continue; }
         eprintln!("backend {bk}");
-        let want = run(gpu.as_ref(), LoadOpts::default());
-        let got = run(gpu.as_ref(), LoadOpts { kv_offload: true, ..Default::default() });
-        assert_eq!(want, got, "{bk}: offloaded logits must equal the in-VRAM ones");
+        let (want, _) = run(gpu.as_ref(), LoadOpts::default());
+        let (ram, faults) = run(gpu.as_ref(), LoadOpts { kv_offload: true, ..Default::default() });
+        assert_eq!(want, ram, "{bk}: offloaded logits must equal the in-VRAM ones");
+        assert_eq!(faults, 0, "{bk}: ram mode has no block cache");
+        let (cached, faults) = run(gpu.as_ref(), LoadOpts { kv_offload: true, kv_cache: true, ..Default::default() });
+        assert_eq!(want, cached, "{bk}: block-cache logits must equal the in-VRAM ones");
+        assert_eq!(faults, 0, "{bk}: the block cache could not place a selected block");
     }
 }
 

@@ -190,13 +190,16 @@ struct Engine {
     /// that continues one of them takes it back instead of prefilling it again. 0 keeps none.
     #[arg(long, default_value_t = 4096)]
     cache_ram: usize,
-    /// Keep the QSA layers' KV cache in host RAM instead of VRAM (qwen4exp on Vulkan): a context beyond VRAM, with
-    /// decode slower until the block cache lands. `off` (default) keeps the VRAM cache.
-    #[arg(long, default_value = "off", value_parser = ["off", "ram"])]
+    /// Keep the QSA layers' KV cache in host RAM instead of VRAM (qwen4exp on Vulkan): a context beyond VRAM.
+    /// `ram` reads the selected cells over PCIe; `cache` also keeps a small VRAM cache of the selected blocks.
+    #[arg(long, default_value = "off", value_parser = ["off", "ram", "cache"])]
     kv_offload: String,
-    /// Cap on host RAM for `--kv-offload ram`, in MB. 0 sizes it from `--ctx` and checks the RAM available.
+    /// Cap on host RAM for `--kv-offload ram|cache`, in MB. 0 sizes it from `--ctx` and checks the RAM available.
     #[arg(long, default_value_t = 0)]
     kv_host_ram: usize,
+    /// VRAM block cache for `--kv-offload cache`, in tokens (0 = twice the model's indexer budget).
+    #[arg(long, default_value_t = 0)]
+    kv_vram_tokens: usize,
     /// GGUF LoRA adapter(s) to apply at runtime as "path:scale" (repeatable; CPU and GPU).
     #[arg(long, value_name = "PATH:SCALE", action = clap::ArgAction::Append)]
     lora: Vec<String>,
@@ -893,9 +896,10 @@ impl Engine {
         };
         let (ns, k) = if self.parallel > 1 { (self.parallel, 0) } else { (1, mtp) };
         let opts = rusting_strata::gpu_model::LoadOpts {
-            kv_offload: self.kv_offload == "ram",
+            kv_offload: self.kv_offload != "off",
+            kv_cache: self.kv_offload == "cache",
             kv_host_ram: self.kv_host_ram << 20,
-            kv_vram_tokens: 0,
+            kv_vram_tokens: self.kv_vram_tokens,
         };
         // Refuse before a weight is uploaded, and without the generic "VRAM ran out" hint.
         if opts.kv_offload {

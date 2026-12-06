@@ -1,0 +1,130 @@
+//! QSA KV block cache (`--kv-offload cache`): the QSA layers' K/V stay in host RAM while a small VRAM cache holds
+//! the 4-cell blocks the indexer selects. `kv_gather.comp` copies missing blocks and rewrites the selected cell
+//! lists (`sel`) from absolute positions to cache positions, so the attention shaders stay unchanged.
+use crate::backend::{Backend, Buf};
+use super::{Layer, Mixer, QsaBufs, QSA_POOL};
+
+/// One QSA layer's cache and its residency tables.
+struct LayerCache {
+    /// K and V blocks: `slots * QSA_POOL` positions, in the same row layout as the host caches.
+    k: Buf,
+    v: Buf,
+    /// The descriptor the shader reads (host/cache addresses, table addresses, geometry).
+    meta: Buf,
+    /// block -> slot + 1 (0 = not resident).
+    pt: Buf,
+    /// slot -> block + 1 (0 = free).
+    owner: Buf,
+    /// The epoch that last selected a block, for eviction and deduplication.
+    seen: Buf,
+    /// (block | slot << 32) of the blocks to copy this forward.
+    tasks: Buf,
+    task_n: Buf,
+    /// Round-robin eviction cursor.
+    clock: Buf,
+    /// A fresh selection epoch per gather.
+    epoch: Buf,
+    /// Set when no slot could be found (a correctness failure the tests check).
+    faults: Buf,
+}
+
+pub(super) struct Cache {
+    /// One entry per layer of this part; `None` for non-QSA layers.
+    layers: Vec<Option<LayerCache>>,
+    /// A zero block for invalidating page-table ranges with a device copy (no host copy, graph-safe).
+    zero: Buf,
+    slots: usize,
+}
+
+impl Cache {
+    /// Allocate the cache for every QSA layer in `layers`, which are this part's global layers `first..`. `qsa`
+    /// supplies the selection geometry (`top`, `nbs`, `sst`, `sel`), `step` the position buffer, and `kv` the K/V
+    /// values of one position. `slots` is the block count; it must exceed `qsa.top + 1` so every selected block can
+    /// be resident at once.
+    pub(super) fn new(gpu: &dyn Backend, layers: &[Layer], first: usize, qsa: &QsaBufs, step: &Buf, slots: usize, kv: usize) -> anyhow::Result<Cache> {
+        let k_row = gpu.kv_words(kv) * 2;
+        let v_row = gpu.kv_words_v(kv) * 2;
+        // The shader copies a block in 8-byte words.
+        anyhow::ensure!(k_row % 8 == 0 && v_row % 8 == 0, "KV offload cache: a row of {k_row}/{v_row} bytes is not 8-byte aligned");
+        anyhow::ensure!(slots > qsa.top, "KV offload cache: {slots} slots for {} selected blocks", qsa.top + 1);
+        anyhow::ensure!(slots <= 4096, "KV offload cache: {slots} slots exceed the shader's 4096-slot limit");
+        let mut out: Vec<Option<LayerCache>> = (0..first + layers.len()).map(|_| None).collect();
+        for (i, l) in layers.iter().enumerate() {
+            let Mixer::Attn { kc, vc, qsa: Some(_), .. } = &l.mixer else { continue; };
+            anyhow::ensure!(kc.len() == 1 && vc.len() == 1, "KV offload cache: one slot only");
+            let k = gpu.zeros::<u8>(slots * QSA_POOL * k_row)?;
+            let v = gpu.zeros::<u8>(slots * QSA_POOL * v_row)?;
+            let pt = gpu.zeros::<u32>(qsa.nbs)?;
+            let owner = gpu.zeros::<u32>(slots)?;
+            let seen = gpu.zeros::<u32>(qsa.nbs)?;
+            let tasks = gpu.zeros::<u64>(slots)?;
+            let task_n = gpu.zeros::<u32>(1)?;
+            let clock = gpu.zeros::<u32>(1)?;
+            let epoch = gpu.zeros::<u32>(1)?;
+            let faults = gpu.zeros::<u32>(1)?;
+            let meta = gpu.zeros::<u8>(136)?;
+            // The shader's `Meta`: fourteen u64 addresses, then six u32 geometry fields (std430, 8-byte aligned).
+            let addrs = [
+                kc[0].addr(), vc[0].addr(), k.addr(), v.addr(), pt.addr(), owner.addr(), seen.addr(),
+                tasks.addr(), task_n.addr(), clock.addr(), epoch.addr(), faults.addr(), qsa.sel.addr(), step.addr(),
+            ];
+            let mut bytes = Vec::with_capacity(136);
+            for a in addrs { bytes.extend_from_slice(&a.to_le_bytes()); }
+            for x in [qsa.nbs, slots, qsa.top, qsa.sst, k_row, v_row] { bytes.extend_from_slice(&(x as u32).to_le_bytes()); }
+            debug_assert_eq!(bytes.len(), 136);
+            gpu.put(&bytes, &meta, 0)?;
+            // The shader reads these with a 64-bit physical address; a wrong layout would fault at dispatch.
+            let back = gpu.get::<u64>(&meta, 0, 14)?;
+            anyhow::ensure!(back == addrs.to_vec(), "KV offload cache: meta descriptor did not round-trip");
+            out[first + i] = Some(LayerCache { k, v, meta, pt, owner, seen, tasks, task_n, clock, epoch, faults });
+        }
+        Ok(Cache { layers: out, zero: gpu.zeros::<u8>(256)?, slots })
+    }
+
+    /// Gather layer `il`'s selected blocks and translate its `sel`. `None` when the layer has no cache or the backend
+    /// cannot run the gather (then the caller reads the host K/V over PCIe as in `ram` mode).
+    pub(super) fn gather(&self, gpu: &dyn Backend, il: usize) -> anyhow::Result<Option<(u64, u64)>> {
+        let Some(l) = self.layers.get(il).and_then(Option::as_ref) else { return Ok(None) };
+        if !gpu.qsa_cache(l.meta.addr())? { return Ok(None); }
+        Ok(Some((l.k.addr(), l.v.addr())))
+    }
+
+    /// Forget the blocks written by a multi-row verify (MTP/draft/ngram). The gather does not run for `nt > 1`, so
+    /// those blocks would otherwise stay resident with their old contents. A device copy from `zero` is recordable
+    /// inside a graph (a host copy is not). The range is widened to cover both possible position bases.
+    pub(super) fn invalidate(&self, gpu: &dyn Backend, pos: usize, nt: usize) -> anyhow::Result<()> {
+        let first = pos.saturating_sub(nt) / QSA_POOL;
+        let last = (pos + nt) / QSA_POOL;
+        for l in self.layers.iter().flatten() {
+            let at = first * 4;
+            let n = ((last + 1 - first) * 4).min(l.pt.len().saturating_sub(at)).min(self.zero.len());
+            if n > 0 { gpu.dtod(&self.zero, 0, &l.pt, at, n)?; }
+        }
+        Ok(())
+    }
+
+    /// Forget every block. Call when the host K/V was rewritten wholesale (prefill, reset, unpark): the per-step
+    /// invalidation only covers the block a decode token writes. The block buffers need no clearing; a slot is read
+    /// only after its block was copied.
+    pub(super) fn clear(&self, gpu: &dyn Backend) -> anyhow::Result<()> {
+        for l in self.layers.iter().flatten() {
+            for b in [&l.pt, &l.owner, &l.seen, &l.task_n, &l.clock, &l.epoch, &l.faults] { gpu.memset(b)?; }
+        }
+        Ok(())
+    }
+
+    /// Non-zero when the shader could not find a slot (tests assert zero).
+    pub(super) fn faults(&self, gpu: &dyn Backend) -> anyhow::Result<usize> {
+        let mut n = 0u32;
+        for l in self.layers.iter().flatten() { n |= gpu.get::<u32>(&l.faults, 0, 1)?[0]; }
+        Ok(n as usize)
+    }
+
+    pub(super) fn slots(&self) -> usize { self.slots }
+
+    /// Bytes of VRAM the caches, tables and descriptors take.
+    pub(super) fn bytes(&self) -> usize {
+        self.layers.iter().flatten().map(|l| l.k.len() + l.v.len() + l.pt.len() + l.owner.len() + l.seen.len()
+            + l.tasks.len() + l.task_n.len() + l.clock.len() + l.epoch.len() + l.faults.len() + l.meta.len()).sum()
+    }
+}

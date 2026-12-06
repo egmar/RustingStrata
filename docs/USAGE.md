@@ -180,8 +180,9 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 | `--vram-margin MB` | 512 | VRAM left free. `512,256` is per device in `--device` order, `0:512,1:256` per GPU index. |
 | `--ram-margin MB`, `--max-ram MB` | 512, 0 | Host RAM left free, or an absolute cap. See [LORA.md](LORA.md). |
 | `--cache-ram MB` | 4096 | Host memory for parked conversations. See [Prompt caching](#prompt-caching). |
-| `--kv-offload {off,ram}` | `off` | Qwen4/QSA on Vulkan: the QSA layers' K/V in host RAM, so `--ctx` can pass what VRAM holds. See [KV offload](#kv-offload-qsa). |
-| `--kv-host-ram MB` | 0 | Cap on host RAM for `--kv-offload ram`; 0 sizes it from `--ctx` and checks the RAM available. |
+| `--kv-offload {off,ram,cache}` | `off` | Qwen4/QSA on Vulkan: the QSA layers' K/V in host RAM, so `--ctx` can pass what VRAM holds. `cache` keeps the selected blocks in VRAM too. See [KV offload](#kv-offload-qsa). |
+| `--kv-host-ram MB` | 0 | Cap on host RAM for `--kv-offload ram|cache`; 0 sizes it from `--ctx` and checks the RAM available. |
+| `--kv-vram-tokens N` | 0 (auto) | `--kv-offload cache`: block-cache size in tokens; 0 uses twice the model's indexer budget. |
 | `--arena` | off | Reads the model into RAM at load instead of mapping it, if it fits with 6 GB to spare. |
 | `--tail-skip R` | 0 (off) | Skips low-ranked experts outside VRAM. Faster decode, other answers. |
 
@@ -265,11 +266,16 @@ and 55% at 28K: its CPU attention reads all 28K rows of each of its 10 attention
 blocks the indexer selects, so the K/V does not have to be resident, and the context is limited by host RAM rather
 than VRAM. The indexer pool stays in VRAM and still grows with `--ctx`.
 
+`--kv-offload cache` adds a small VRAM cache of the selected 4-cell blocks. Consecutive tokens select mostly the
+same blocks, so most reads hit VRAM; the rest are copied from host RAM inside the same step. It costs about twice
+the indexer budget in VRAM (`--kv-vram-tokens`). Multi-row draft verify steps read host RAM and invalidate the
+blocks they wrote, so the next decode refills them.
+
 - Qwen4 (`qwen4exp`) on Vulkan only for now; one slot and one GPU. It is refused on dense models and with
   `STRATA_KV_HOST`.
 - `--kv q8` is recommended: at 1M context ten QSA layers take about 11 GB of host RAM with q8, 21 GB with f16.
-- Prefill reads the host cache over PCIe and is slower than the in-VRAM cache. Decode is slower too until the
-  selected-block cache lands; output is unchanged (the same values are read, only from host memory).
+- `ram` reads every selected cell over PCIe and is slower; `cache` is the fast path. Output is unchanged in both
+  (the same values are read, only from another memory).
 - `--cache-ram` parking copies the K/V into ordinary host memory, so long contexts will not park until that is
   reworked; set `--cache-ram 0` if the duplicate memory matters.
 

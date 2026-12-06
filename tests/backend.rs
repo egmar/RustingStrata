@@ -107,6 +107,75 @@ fn host_mailbox_is_shared_with_kernels() {
     }
 }
 
+/// The QSA block-cache shader in isolation: a dense row at position 5 selects blocks 0..1, which must be copied
+/// to slots 0/1 and the cell list rewritten to cache positions.
+#[test]
+fn qsa_cache_gather_translates_and_copies() {
+    for (bk, g) in common::backends() {
+        if !g.host_kv() { eprintln!("SKIP: {bk} has no host KV memory"); continue; }
+        eprintln!("backend {bk}");
+        let (ctx, nbs, slots, top, sst) = (16usize, 4usize, 8usize, 1usize, 9usize);
+        let (k_row, v_row) = (16usize, 16usize); // one KV head of 8 f16 values
+        let host_k: Vec<u8> = (0..ctx * k_row).map(|i| (i as u8).wrapping_mul(7).wrapping_add(1)).collect();
+        let host_v: Vec<u8> = (0..ctx * v_row).map(|i| (i as u8).wrapping_mul(11).wrapping_add(3)).collect();
+        let hk = g.alloc_host(host_k.len()).unwrap();
+        g.put(&host_k, &hk, 0).unwrap();
+        let hv = g.alloc_host(host_v.len()).unwrap();
+        g.put(&host_v, &hv, 0).unwrap();
+        let ck = g.zeros::<u8>(slots * 4 * k_row).unwrap();
+        let cv = g.zeros::<u8>(slots * 4 * v_row).unwrap();
+        let pt = g.zeros::<u32>(nbs).unwrap();
+        let owner = g.zeros::<u32>(slots).unwrap();
+        let seen = g.zeros::<u32>(nbs).unwrap();
+        let tasks = g.zeros::<u64>(slots).unwrap();
+        let task_n = g.zeros::<u32>(1).unwrap();
+        let clock = g.zeros::<u32>(1).unwrap();
+        let epoch = g.zeros::<u32>(1).unwrap();
+        let faults = g.zeros::<u32>(1).unwrap();
+        let sel = g.zeros::<i32>(16).unwrap();
+        g.put(&[-1i32], &sel, 0).unwrap(); // dense row
+        let step = g.zeros::<i32>(2).unwrap();
+        g.put(&[5i32, 0], &step, 0).unwrap();
+        let meta = g.zeros::<u8>(136).unwrap();
+        let mut bytes = Vec::new();
+        for a in [hk.addr(), hv.addr(), ck.addr(), cv.addr(), pt.addr(), owner.addr(), seen.addr(), tasks.addr(),
+                  task_n.addr(), clock.addr(), epoch.addr(), faults.addr(), sel.addr(), step.addr()] {
+            bytes.extend_from_slice(&a.to_le_bytes());
+        }
+        for x in [nbs, slots, top, sst, k_row, v_row] { bytes.extend_from_slice(&(x as u32).to_le_bytes()); }
+        g.put(&bytes, &meta, 0).unwrap();
+        assert!(g.qsa_cache(meta.addr()).unwrap());
+        g.sync().unwrap();
+        assert_eq!(g.get::<i32>(&sel, 0, 7).unwrap(), [6, 0, 1, 2, 3, 4, 5]);
+        let ck_b = g.get::<u8>(&ck, 0, slots * 4 * k_row).unwrap();
+        assert_eq!(&ck_b[..64], &host_k[..64], "{bk}: block 0 in slot 0");
+        assert_eq!(&ck_b[64..128], &host_k[64..128], "{bk}: block 1 in slot 1");
+        assert_eq!(g.get::<u32>(&faults, 0, 1).unwrap()[0], 0, "{bk}: no fault");
+
+        // The same commands recorded once in an engine graph and replayed: replay must not fault.
+        let sel_reset = g.zeros::<i32>(16).unwrap();
+        g.put(&[-1i32], &sel_reset, 0).unwrap();
+        for run in 0..2 {
+            g.graph(0x5151, &mut || {
+                for b in [&pt, &owner, &seen, &task_n, &clock, &epoch, &faults] { g.memset(b)?; }
+                g.dtod(&sel_reset, 0, &sel, 0, 64)?;
+                g.qsa_cache(meta.addr())?;
+                Ok(())
+            }).unwrap();
+            g.sync().unwrap();
+            assert_eq!(g.get::<i32>(&sel, 0, 7).unwrap(), [6, 0, 1, 2, 3, 4, 5], "{bk}: graph run {run}");
+            assert_eq!(g.get::<u32>(&faults, 0, 1).unwrap()[0], 0, "{bk}: graph run {run} fault");
+        }
+    }
+}
+
+/// The QSA block-cache shader's Workgroup memory must be parseable by the preflight (and fit the 4 KB block list).
+#[test]
+fn kv_gather_spirv_is_readable() {
+    let bytes = rusting_strata::vulkan::spv_smem::shared_bytes("kv_gather", &[], 0).unwrap();
+    assert!(bytes >= 4096, "kv_gather: {bytes} bytes of Workgroup memory");
+}
+
 /// The Workgroup shared-memory accounting of the committed SPIR-V: no model, no GPU, no pipeline.
 /// `gemmi_dp`'s table arrays are sized by the weight type `T` and the super-block bytes `SBB`; its KS (16 or 32) is
 /// the difference between the two values, the measured sizes of the committed SPIR-V.

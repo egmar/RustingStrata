@@ -666,6 +666,10 @@ pub trait Backend: Send {
     fn qsa_select(&self, _q: u64, _pool: u64, _score: u64, _sel: u64, _mask: u64, _step: u64, _r0: usize, _rows: usize, _nbs: usize, _top: usize, _sst: usize, _mw: usize, _win: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: QSA sparse attention not implemented", self.name())
     }
+    /// QSA block-cache gather (`--kv-offload cache`): copy the selected 4-cell blocks from the host K/V into the
+    /// VRAM cache and rewrite `sel` from absolute positions to cache positions. `meta` describes the layer (see
+    /// `gpu_model::kv_offload`). Ok(false): not supported, the caller reads the host K/V directly.
+    fn qsa_cache(&self, _meta: u64) -> anyhow::Result<bool> { Ok(false) }
     fn moe_combine_seq(&self, x: u64, ye: u64, wts: u64, inv: u64, k: usize, sh: u64, sg: u64, n: usize, t: usize) -> anyhow::Result<()>;
     fn norm_gate(&self, o: u64, w: u64, z: u64, n: usize, heads: usize, eps: f32) -> anyhow::Result<()>;
     /// `norm_gate`, then either returns 0, or also writes o (all heads of a token as one row) quantized as `quant_xq`
