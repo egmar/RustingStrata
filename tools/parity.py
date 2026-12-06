@@ -37,6 +37,11 @@ ap.add_argument(
     action="store_true",
     help="drop the empty think block (models without thinking, e.g. *-Instruct-2507)",
 )
+ap.add_argument(
+    "--ref-only",
+    action="store_true",
+    help="only fill the llama.cpp reference cache (phase 1), then exit; run phase 2 later with the server stopped",
+)
 a = ap.parse_args()
 root = pathlib.Path(__file__).resolve().parent.parent
 cache = root / a.ref
@@ -75,6 +80,10 @@ for p in prompts:
     ref[p] = {"ids": ids, "cont": r["tokens"]}
     json.dump(ref, open(cache, "w", encoding="utf-8"))
     print("ref", len(ids), "prompt tokens ->", len(r["tokens"]), flush=True)
+
+if a.ref_only:
+    print("reference cache ready")
+    sys.exit(0)
 
 alt = json.load(open(root / a.alt, encoding="utf-8")) if (root / a.alt).exists() else None
 agree = either = total = 0
