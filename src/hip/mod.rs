@@ -94,6 +94,8 @@ pub struct Gpu {
     next_copy_mark: std::sync::atomic::AtomicUsize,
     /// The loaded kernels: `fns` point into it.
     module: ffi::Module,
+    /// This handle loaded `module` and created the streams; a `share` borrows them and must not unload them.
+    own: bool,
     fns: HashMap<String, ffi::Func>,
     /// "gfx1201": the target hiprtc compiled for.
     arch: String,
@@ -157,6 +159,8 @@ pub struct Gpu {
     /// Q6_K repack scratch (`STRATA_Q6K_REPACK=1`): (buf, weight ptr, rows, cols, byte stride) of the last repacked
     /// dense weight, or a None key.
     q6r: Mutex<(Buf, Option<[u64; 4]>)>,
+    /// Pinned host RAM the device reads over PCIe works here (`alloc_host`, `--kv-offload`).
+    host_kv: bool,
 }
 
 // The HIP handles are raw pointers but the runtime is thread-safe for the calls the backend makes, and `Backend`
@@ -608,12 +612,11 @@ impl Gpu {
         let qsel = alloc_raw(&hip, None, QSEL_ROWS * QSEL_ROW * 4)?;
         hip.check(unsafe { (hip.memset_async)(qsel.addr() as *mut c_void, 0, qsel.len(), stream) }, "hipMemsetAsync(qsel)")?;
         // Pinned ring for large host-to-device copies.
-        let mut host: *mut c_void = std::ptr::null_mut();
-        hip.check(unsafe { (hip.host_malloc)(&mut host, RING, ffi::HOST_MALLOC_PORTABLE | ffi::HOST_MALLOC_MAPPED) }, "hipHostMalloc(ring)")?;
-        let mut dev: *mut c_void = std::ptr::null_mut();
-        hip.check(unsafe { (hip.host_device_ptr)(&mut dev, host, 0) }, "hipHostGetDevicePointer(ring)")?;
-        let staging = Staging { _pin: Buf::new(dev as u64, RING, PinnedHost { hip: hip.clone(), p: host }), host: host.cast(), head: 0, busy: VecDeque::new() };
+        let staging = Staging::new(&hip)?;
         let pci = hip.pci_bus_id(device as i32);
+        // `--kv-offload` needs host RAM the card reads over PCIe: probe it once, so a failure refuses the flag
+        // with a clear message instead of failing a large cache allocation later.
+        let host_kv = alloc_host_buf(&hip, 4096, true).is_ok();
         let sms = hip.attribute(ffi::ATTR_MULTIPROCESSOR_COUNT, device as i32).unwrap_or(16).max(1) as usize;
         let wm = hip_wmma && wmma_arch(&arch);
         let (mla_wmma, idx_wmma) = (wm && std::env::var_os("STRATA_MLA_SIMT").is_none(), wm && std::env::var("STRATA_IDX_WMMA").is_ok_and(|v| v == "1"));
@@ -626,10 +629,10 @@ impl Gpu {
             .then(|| ffi::Blas::open().ok()).flatten()
             .filter(|b| b.set_stream(stream).is_ok());
         if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
-        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), copyq, copying: Default::default(), copy_ev, copy_pending: Default::default(), copy_marks, next_copy_mark: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, gather_wmma, am: am_buf, qsel,
+        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), copyq, copying: Default::default(), copy_ev, copy_pending: Default::default(), copy_marks, next_copy_mark: Default::default(), module, own: true, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, gather_wmma, am: am_buf, qsel,
                  graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
                  q8: Mutex::new((q8, None)), q8_gate: Mutex::new((q8_gate, None)),
-                 q6r: Mutex::new((q6r, None)) })
+                 q6r: Mutex::new((q6r, None)), host_kv })
     }
 
     /// Repack a dense Q6_K weight (rows x cols) into the `gemmi_q6_k_r` layout in a reused device scratch of at most
@@ -649,6 +652,7 @@ impl Gpu {
         r.1 = Some(key);
         Ok(dst)
     }
+
 
     pub fn arch(&self) -> &str { &self.arch }
 
@@ -1077,6 +1081,19 @@ struct Staging {
     busy: VecDeque<(usize, usize, Event)>,
 }
 
+impl Staging {
+    fn new(hip: &Arc<ffi::Hip>) -> anyhow::Result<Staging> {
+        let mut host: *mut c_void = std::ptr::null_mut();
+        hip.check(unsafe { (hip.host_malloc)(&mut host, RING, ffi::HOST_MALLOC_PORTABLE | ffi::HOST_MALLOC_MAPPED) }, "hipHostMalloc(ring)")?;
+        let mut dev: *mut c_void = std::ptr::null_mut();
+        if let Err(e) = hip.check(unsafe { (hip.host_device_ptr)(&mut dev, host, 0) }, "hipHostGetDevicePointer(ring)") {
+            unsafe { (hip.host_free)(host) };
+            return Err(e);
+        }
+        Ok(Staging { _pin: Buf::new(dev as u64, RING, PinnedHost { hip: hip.clone(), p: host }), host: host.cast(), head: 0, busy: VecDeque::new() })
+    }
+}
+
 impl Drop for Gpu {
     /// Unlock what `pin_host` locked, before the mapping it belongs to goes.
     fn drop(&mut self) {
@@ -1086,11 +1103,14 @@ impl Drop for Gpu {
         // The runtime outlives this device (`ffi::HIP`), so what the device loaded goes here: 39 MB of host memory an
         // open, 22 MB of it the module. The graphs first, their nodes are this module's kernels.
         self.graphs.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
-        unsafe {
-            (self.hip.module_unload)(self.module);
-            (self.hip.stream_destroy)(self.copyq);
-            (self.hip.stream_destroy)(self.side);
-            (self.hip.stream_destroy)(self.stream);
+        // A `share` borrowed the module and the streams from the handle that loaded them.
+        if self.own {
+            unsafe {
+                (self.hip.module_unload)(self.module);
+                (self.hip.stream_destroy)(self.copyq);
+                (self.hip.stream_destroy)(self.side);
+                (self.hip.stream_destroy)(self.stream);
+            }
         }
     }
 }
@@ -1272,7 +1292,7 @@ fn kernel_names(wmma: bool) -> Vec<String> {
     // The repack and its GEMMs exist only in the WMMA build (`GEMMI_WMMA`).
     if wmma { v.extend(["repack_q6k", "gemmi_q6_k_r", "gemmis_q6_k_r"].map(String::from)); }
     v.extend(["mla_attn_wmma", "idx_score_wmma", "attn_prefill_gather_wmma", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8", "dense_prefetch",
-              "relu_sqr", "nemo_read", "nemo_write", "nemo_kv", "nemo_attn", "nemo_attn_chunk", "nemo_gdp", "nemo_conv_chunk", "nemo_gdp_scan", "nemo_gdp_norm"].map(String::from));
+              "relu_sqr", "nemo_read", "nemo_write", "nemo_kv", "nemo_attn", "nemo_attn_chunk", "nemo_gdp", "nemo_conv_chunk", "nemo_gdp_scan", "nemo_gdp_norm", "qsa_gather", "qsa_gather_copy"].map(String::from));
     // MXFP4 is compiled HIP-only (`ITYPES_EXTRA` in kernels.cu); the names match `kernel_names_with`'s list for one type.
     v.extend(["dequant", "dequant_h", "dequant_hg", "gemv", "gemvn", "moe_gemv", "gemm", "gemms", "gemmm"].iter().map(|p| format!("{p}_mxfp4")));
     v.extend(["gemv", "gemvn", "moe_gemv", "gemvr"].iter().flat_map(|p| [format!("{p}_mxfp4"), format!("{p}_mxfp4_p")]));
@@ -1394,6 +1414,62 @@ impl Backend for Gpu {
 
     fn device(&self) -> String { self.hip.device_name(self.device as i32) }
 
+    /// A second handle on the same device and streams (the draft model's), with its own scratch, rings and graphs:
+    /// the kernels and the shared context are the same, so their work is ordered with the main handle's.
+    fn share(&self) -> anyhow::Result<Box<dyn Backend>> {
+        let marks = (0..MARKS).map(|_| Event::new(&self.hip)).collect::<anyhow::Result<Vec<_>>>()?;
+        let qsel = alloc_raw(&self.hip, None, QSEL_ROWS * QSEL_ROW * 4)?;
+        self.hip.check(unsafe { (self.hip.memset_async)(qsel.addr() as *mut c_void, 0, qsel.len(), self.stream) }, "hipMemsetAsync(qsel)")?;
+        Ok(Box::new(Gpu {
+            hip: self.hip.clone(),
+            device: self.device,
+            stream: self.stream,
+            side: self.side,
+            marks,
+            next_mark: Default::default(),
+            pinned: Default::default(),
+            beside: Default::default(),
+            beside_lag: Default::default(),
+            copyq: self.copyq,
+            copying: Default::default(),
+            copy_ev: Event::new(&self.hip)?,
+            copy_pending: Default::default(),
+            copy_marks: (0..COPY_MARKS).map(|_| Event::new(&self.hip)).collect::<anyhow::Result<Vec<_>>>()?,
+            next_copy_mark: Default::default(),
+            module: self.module,
+            own: false,
+            fns: self.fns.clone(),
+            arch: self.arch.clone(),
+            kv_mode: self.kv_mode,
+            kv_k_mode: self.kv_k_mode,
+            kv_v_mode: self.kv_v_mode,
+            flags: self.flags,
+            pci: self.pci.clone(),
+            max_smem: self.max_smem,
+            sms: self.sms,
+            mla_wmma: self.mla_wmma,
+            idx_wmma: self.idx_wmma,
+            gather_wmma: self.gather_wmma,
+            am: alloc_raw(&self.hip, None, 64 * AMAX_PARTS * 8)?,
+            graphs: Mutex::new(HashMap::new()),
+            graph_failed: Default::default(),
+            fr: Mutex::new((HashMap::new(), Vec::new())),
+            staging: Mutex::new(Staging::new(&self.hip)?),
+            // Its own hipblas handle on the same stream: the parent's is not `Sync` to hand out twice.
+            blas: self.blas.as_ref().and_then(|_| ffi::Blas::open().ok()).filter(|b| b.set_stream(self.stream).is_ok()),
+            att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(),
+            blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(),
+            moe_plan: Default::default(),
+            q8: Mutex::new((alloc_raw(&self.hip, None, 1)?, None)),
+            q8_gate: Mutex::new((alloc_raw(&self.hip, None, 1)?, None)),
+            q6r: Mutex::new((alloc_raw(&self.hip, None, 1)?, None)),
+            qsel,
+            host_kv: self.host_kv,
+            margin: std::sync::atomic::AtomicUsize::new(self.margin.load(std::sync::atomic::Ordering::Relaxed)),
+            freed: self.freed.clone(),
+        }))
+    }
+
     fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
         self.use_dev();
         self.check_floor(bytes)?;
@@ -1404,14 +1480,16 @@ impl Backend for Gpu {
 
     fn set_vram_margin(&self, bytes: usize) { self.margin.store(bytes, std::sync::atomic::Ordering::Relaxed) }
 
-    /// `STRATA_KV_HOST` on HIP: the K/V cache in pinned host memory mapped into the device address space, so the
-    /// GPU kernels read it over PCIe and the VRAM it would take is free for experts. The CPU attention reads and
-    /// writes this cache when the layer decodes on the CPU, so the pages stay CPU-coherent.
+    /// Pinned host RAM mapped into the device address space, zeroed: `STRATA_KV_HOST`'s caches and the `--kv-offload`
+    /// K/V live here, and the attention and block-copy kernels read them over PCIe. Non-coherent by default (the GPU
+    /// is the only reader); coherent when `STRATA_KV_HOST` runs CPU attention over it.
     fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { alloc_host_buf(&self.hip, bytes, true) }
 
-    /// A host cache only the GPU reads (a sparse layer's K/V): allocated non-coherent, which lets the GPU cache the
-    /// pages and makes the scattered per-cell reads noticeably cheaper (gfx11: 433-461 -> 151-194 us a launch).
+    /// A host cache only the GPU reads (a sparse layer's K/V, and a `--kv-offload` cache): allocated non-coherent,
+    /// which lets the GPU cache the pages and makes the scattered per-cell reads noticeably cheaper
+    /// (gfx11: 433-461 -> 151-194 us a launch).
     fn alloc_host_gpu_reads(&self, bytes: usize) -> anyhow::Result<Buf> { alloc_host_buf(&self.hip, bytes, false) }
+    fn host_kv(&self) -> bool { self.host_kv }
 
     /// `htod_on` the kernels' stream, or the copy queue inside `beside`: a copy inside it runs beside the kernels.
     fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
@@ -2239,6 +2317,15 @@ impl Backend for Gpu {
         }
         launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32, win as i32);
         Ok(())
+    }
+
+    /// `--kv-offload cache`: plan the selected blocks and copy the misses from host RAM into the VRAM cache. The plan
+    /// rewrites `sel` to cache positions in place, so the attention launched after it (same stream) reads the cache.
+    fn qsa_cache(&self, meta: u64, sel: u64, step: u64) -> anyhow::Result<bool> {
+        launch!(self, "qsa_gather", cfg((1, 1), 1024, 0), meta, sel, step);
+        // 32 blocks copy the missed blocks in parallel (a block at a time, all threads of a block).
+        launch!(self, "qsa_gather_copy", cfg((32, 1), 256, 0), meta);
+        Ok(true)
     }
 
     fn moe_combine_seq(&self, x: u64, ye: u64, wts: u64, inv: u64, k: usize, sh: u64, sg: u64, n: usize, t: usize) -> anyhow::Result<()> {

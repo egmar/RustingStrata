@@ -124,7 +124,7 @@ A request alone on a `--parallel 4` server decodes at 105 tok/s (106 with `--par
 - MTP drafting is off (`--mtp` is ignored). Without `--gpu`, `--parallel` is ignored.
 - `--ctx` is per slot. N slots take N times the KV memory, so fewer experts fit in VRAM. The `GPU memory:` line at start
   shows the split. `--kv q8` gets much of it back.
-- With `--kv-offload ram` or `cache` (Qwen4 on Vulkan) each slot's K/V is in host RAM and `cache` keeps only the
+- With `--kv-offload ram` or `cache` (Qwen4 on Vulkan or HIP) each slot's K/V is in host RAM and `cache` keeps only the
   selected blocks in VRAM, so slots no longer multiply VRAM KV. `--kv-host-ram` caps the host total and the load
   refuses if it does not fit.
 
@@ -329,7 +329,7 @@ load balancer can send the next request to the server with the lowest `waiting /
 `strata_up`, `strata_uptime_seconds`, `strata_slots`, `strata_busy`, `strata_waiting`, `strata_requests_total`,
 `strata_prompt_tokens_total`, `strata_cached_prompt_tokens_total`, `strata_completion_tokens_total`,
 `strata_vram_used_bytes`, `strata_vram_total_bytes`, `strata_ram_cap_bytes` and, for MoE models,
-`strata_expert_hits_total` and `strata_expert_misses_total`, and with `--kv-offload` (Qwen4 on Vulkan)
+`strata_expert_hits_total` and `strata_expert_misses_total`, and with `--kv-offload` (Qwen4 on Vulkan or HIP)
 `strata_kv_host_bytes`, `strata_kv_cache_hits_total` and `strata_kv_cache_misses_total`. The per-model counters
 restart at each model load.
 

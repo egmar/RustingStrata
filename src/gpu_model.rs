@@ -1125,7 +1125,7 @@ fn update_short_oob(in_set: &[bool], mut win: u64, tokens: &[u32]) -> (u64, bool
 /// Load options that are not part of the older constructors. `Default` is the historical behavior.
 #[derive(Clone, Copy, Default)]
 pub struct LoadOpts {
-    /// QSA layers' K/V in host RAM the device reads over PCIe (`--kv-offload ram`, Vulkan).
+    /// QSA layers' K/V in host RAM the device reads over PCIe (`--kv-offload ram`, Vulkan or HIP).
     pub kv_offload: bool,
     /// Also keep a VRAM block cache of the selected blocks (`--kv-offload cache`).
     pub kv_cache: bool,
@@ -1395,7 +1395,7 @@ impl<'a> GpuModel<'a> {
         // KV offload: the QSA layers' K/V in host RAM, read over PCIe by the sparse attention.
         let mut kv_host_bytes = 0usize;
         if offload {
-            ensure!(gpu.host_kv(), "--kv-offload ram: the {} backend has no host KV memory (Vulkan for now)", gpu.name());
+            ensure!(gpu.host_kv(), "--kv-offload ram: the {} backend has no host KV memory (Vulkan or HIP)", gpu.name());
             ensure!(qsa_on, "--kv-offload ram: needs a QSA model (qwen4exp with indexer tensors)");
             ensure!(!(0..c.n_layer).any(crate::host_attn::on_host), "--kv-offload ram and STRATA_KV_HOST: use one or the other");
             let layers = range.clone().filter(|&il| qsa_layer(il)).count();
