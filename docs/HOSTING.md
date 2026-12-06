@@ -124,6 +124,9 @@ A request alone on a `--parallel 4` server decodes at 105 tok/s (106 with `--par
 - MTP drafting is off (`--mtp` is ignored). Without `--gpu`, `--parallel` is ignored.
 - `--ctx` is per slot. N slots take N times the KV memory, so fewer experts fit in VRAM. The `GPU memory:` line at start
   shows the split. `--kv q8` gets much of it back.
+- With `--kv-offload ram` or `cache` (Qwen4 on Vulkan) each slot's K/V is in host RAM and `cache` keeps only the
+  selected blocks in VRAM, so slots no longer multiply VRAM KV. `--kv-host-ram` caps the host total and the load
+  refuses if it does not fit.
 
 `--parallel 4`, 4 short requests at once on the 3060:
 

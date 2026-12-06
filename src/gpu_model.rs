@@ -1802,14 +1802,18 @@ impl<'a> GpuModel<'a> {
         let (dk, nk, nv) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank);
         let channels = c.ssm_d_inner + 2 * nk * dk;
         let kv = c.n_head_kv * c.head_dim;
+        let qsa_layer = |il: usize| c.idx_top_k > 0 && il < c.n_layer && m.w.layer(il, "indexer.k_proj.weight").is_ok();
+        let qsa_on = (0..c.n_layer).any(|il| qsa_layer(il));
+        if qsa_on { ensure!(c.idx_head_dim == QSA_D && c.idx_n_head == QSA_H, "QSA indexer: {} heads of {} (the GPU kernels take {QSA_H} of {QSA_D})", c.idx_n_head, c.idx_head_dim); }
+        let offload = opts.kv_offload;
         // Several slots of a model without experts: each slot's attention KV starts at KV_START positions and doubles
         // when a request needs more (`kv_need`), up to `ctx`, so that short requests do not each hold `ctx` of VRAM.
-        // A host-RAM KV layer (STRATA_KV_HOST) keeps its `ctx`: growing allocates in VRAM.
+        // A host-RAM KV layer (STRATA_KV_HOST or --kv-offload) keeps its `ctx`: growing allocates in VRAM.
         // `STRATA_KV_GROW_MOE=1` grows the one slot of a model with experts too (the expert slots give up what the KV
         // takes); with `--parallel` each slot of such a model keeps `ctx`.
         let grow_one = ns == 1 && std::env::var_os("STRATA_KV_GROW_MOE").is_some_and(|v| v != "0");
         let grow = (ns > 1 && !c.is_moe() || grow_one) && ctx > KV_START
-            && !(0..c.n_layer).any(crate::host_attn::on_host);
+            && !(0..c.n_layer).any(crate::host_attn::on_host) && !offload;
         let mut kv0 = if grow { KV_START } else { ctx };
         let k = k.min(gpu.verify_rows() - 1);
         // The draft head goes with the last layers (a split model's last part): it reads their hidden rows.
@@ -1820,19 +1824,28 @@ impl<'a> GpuModel<'a> {
             // Attention-only models have no convolution state (ssm_conv is zero).
             let delta_bytes = 4 * (c.ssm_conv.saturating_sub(1) * channels + nv * c.ssm_dv() * dk);
             let attn_bytes = |rows, heads, dim| 2 * (gpu.kv_words(rows * heads * dim, dim) + gpu.kv_words_v(rows * heads * dim, dim));
-            let on_host = crate::host_attn::on_host;
+            // Host-attention layers and --kv-offload QSA layers keep their K/V in host RAM: no per-slot VRAM for them.
+            let on_host = |il: usize| crate::host_attn::on_host(il) || (offload && qsa_layer(il));
             let stage_bytes = if std::env::var_os("STRATA_HA_NO_STAGE").is_none()
                 && range.clone().any(|il| c.layers[il] == LayerKind::Attn && on_host(il))
             {
                 // Host KV disables growth, so the single shared staging pair covers ctx rows.
                 attn_bytes(ctx, c.n_head_kv, c.head_dim)
             } else { 0 };
+            // The --kv-offload block cache lives in VRAM; count it against every slot (conservative).
+            let off_layers = range.clone().filter(|&il| offload && qsa_layer(il)).count();
+            let cache_bytes = if opts.kv_cache {
+                let top = c.idx_top_k / QSA_POOL;
+                let blocks = if opts.kv_vram_tokens > 0 { (opts.kv_vram_tokens / QSA_POOL).max(top + 1) } else { 2 * (top + 1) + 8 };
+                let (kr, vr) = (gpu.kv_words(kv, c.head_dim) * 2, gpu.kv_words_v(kv, c.head_dim) * 2);
+                (blocks * QSA_POOL * (kr + vr) + 2 * (ctx / QSA_POOL) * 4 + blocks * 4 + blocks * 8 + 6 * 4 + 120) * off_layers
+            } else { 0 };
             let per = |rows| {
                 let attn = attn_bytes(rows, c.n_head_kv, c.head_dim);
                 let draft = if mtp {
                     c.eagle3.as_ref().map_or(attn, |ec| attn_bytes(ctx, ec.n_head_kv, ec.head_dim))
                 } else { 0 };
-                slot_state_bytes(range.clone(), &c.layers, delta_bytes, attn, uma, on_host) + draft
+                slot_state_bytes(range.clone(), &c.layers, delta_bytes, attn, uma, on_host) + draft + cache_bytes
             };
             let max_lora_rows = TMAX.max(if chunk > 0 && ns > STEP_ROWS { ns.min(128) } else { 0 });
             let w = part_weight_bytes(m, range.clone(), last, gpu.has_lora_rows(), max_lora_rows);
@@ -1845,26 +1858,21 @@ impl<'a> GpuModel<'a> {
             if fit < ns { crate::say!("--parallel {ns}: the state of {fit} slots fits in GPU memory; the other requests wait for a free slot"); }
             fit
         } else { ns };
-        let qsa_layer = |il: usize| c.idx_top_k > 0 && il < c.n_layer && m.w.layer(il, "indexer.k_proj.weight").is_ok();
-        let qsa_on = (0..c.n_layer).any(|il| qsa_layer(il));
-        if qsa_on { ensure!(c.idx_head_dim == QSA_D && c.idx_n_head == QSA_H, "QSA indexer: {} heads of {} (the GPU kernels take {QSA_H} of {QSA_D})", c.idx_n_head, c.idx_head_dim); }
-        // KV offload (Phase 1): the QSA layers' K/V in host RAM, read over PCIe by the sparse attention.
-        let offload = opts.kv_offload;
+        // KV offload: the QSA layers' K/V in host RAM, read over PCIe by the sparse attention.
         if offload {
-            ensure!(ns == 1, "--kv-offload ram: one slot for now (a request at a time; --parallel comes with the cache phase)");
             ensure!(gpu.host_kv(), "--kv-offload ram: the {} backend has no host KV memory (Vulkan for now)", gpu.name());
             ensure!(qsa_on, "--kv-offload ram: needs a QSA model (qwen4exp with indexer tensors)");
             ensure!(!(0..c.n_layer).any(crate::host_attn::on_host), "--kv-offload ram and STRATA_KV_HOST: use one or the other");
-            let layers = (0..c.n_layer).filter(|&il| m.w.layer(il, "indexer.k_proj.weight").is_ok()).count();
-            let bytes = kv_offload_bytes(m, gpu.as_ref(), ctx);
+            let layers = range.clone().filter(|&il| qsa_layer(il)).count();
+            let bytes = kv_offload_bytes(m, gpu.as_ref(), ctx) * ns;
             if opts.kv_host_ram > 0 {
-                ensure!(bytes <= opts.kv_host_ram, "--kv-offload ram needs {} MB of host RAM at --ctx {ctx}, over --kv-host-ram {} MB; lower --ctx or --kv q8/q4, or raise --kv-host-ram", bytes >> 20, opts.kv_host_ram >> 20);
+                ensure!(bytes <= opts.kv_host_ram, "--kv-offload ram needs {} MB of host RAM at --ctx {ctx} x {ns} slot(s), over --kv-host-ram {} MB; lower --ctx, --parallel or --kv q8/q4, or raise --kv-host-ram", bytes >> 20, opts.kv_host_ram >> 20);
             }
             if let Some(avail) = crate::memory::available_ram() {
-                ensure!(bytes as u64 <= avail, "--kv-offload ram needs {} MB of host RAM at --ctx {ctx}, only {} MB is available; lower --ctx or --kv", bytes >> 20, avail >> 20);
+                ensure!(bytes as u64 <= avail, "--kv-offload ram needs {} MB of host RAM at --ctx {ctx} x {ns} slot(s), only {} MB is available; lower --ctx, --parallel or --kv", bytes >> 20, avail >> 20);
             }
-            crate::say!("KV offload: {layers} QSA layers, {} MB of K/V in host RAM at --ctx {ctx}, {} MB of VRAM freed; the indexer pool ({} MB) stays in VRAM",
-                bytes >> 20, bytes >> 20, (layers * ctx * QSA_D / QSA_POOL * 4) >> 20);
+            crate::say!("KV offload: {layers} QSA layers x {ns} slot(s), {} MB of K/V in host RAM at --ctx {ctx}, {} MB of VRAM freed; the indexer pool ({} MB) stays in VRAM",
+                bytes >> 20, bytes >> 20, (layers * ctx * QSA_D / QSA_POOL * 4 * ns) >> 20);
         }
 
         let k = k.min(gpu.verify_rows() - 1);
@@ -2576,7 +2584,7 @@ impl<'a> GpuModel<'a> {
                 "--kv-offload cache: sliding-window QSA layers are not supported yet");
             let auto = 2 * (q.top + 1) + 8;
             let want = if opts.kv_vram_tokens > 0 { (opts.kv_vram_tokens / QSA_POOL).max(q.top + 1) } else { auto };
-            Some(kv_offload::Cache::new(&*gpu, &layers, range.start, q, &step_buf, want, kv, c.head_dim)?)
+            Some(kv_offload::Cache::new(&*gpu, &layers, range.start, ns, q, want, kv, c.head_dim)?)
         } else { None };
         if let Some(c) = &offload_cache {
             crate::say!("KV block cache: {} slots a QSA layer, {:.0} MB of VRAM", c.slots(), c.bytes() as f64 / 1048576.0);
@@ -2636,10 +2644,13 @@ impl<'a> GpuModel<'a> {
         } else {
             None
         };
-        // STRATA_KV_HOST: one layer's cache-sized VRAM buffer pair. Prefill copies a host layer's cache prefix into it
-        // (a DMA copy, ~10x what the attention kernel reads from mapped memory) and runs the usual kernel on it.
-        // Offload (--kv-offload ram) keeps VRAM flat: prefill reads the host cache over PCIe instead.
-        let kv_stage = if offload { None } else { match range.clone().zip(&layers).filter(|(il, _)| *il < c.n_layer && crate::host_attn::on_host(*il))
+        // STRATA_KV_HOST or --kv-offload: one layer's cache-sized VRAM buffer pair. Prefill copies a host layer's
+        // cache prefix into it (a DMA copy, ~10x what the attention kernel reads from mapped memory) and runs the
+        // usual kernel on it. If VRAM is short, prefill reads the host cache over PCIe instead. The MTP head's
+        // layer is never staged: its cache stays in VRAM and its verify rows decode on the GPU (see `mtp_forward`).
+        let stage_layer = |il: usize, l: &Layer| il < c.n_layer && (crate::host_attn::on_host(il)
+            || (offload && matches!(&l.mixer, Mixer::Attn { qsa: Some(_), .. })));
+        let kv_stage = match range.clone().zip(layers.iter()).filter(|(il, l)| stage_layer(*il, l))
             .filter_map(|(_, l)| match &l.mixer { Mixer::Attn { kc, vc, .. } => Some((kc.first()?.len(), vc.first()?.len())), _ => None })
             .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1))) {
             Some((bk, bv)) if std::env::var_os("STRATA_HA_NO_STAGE").is_none() => match (gpu.alloc(bk), gpu.alloc(bv)) {
@@ -2647,7 +2658,7 @@ impl<'a> GpuModel<'a> {
                 _ => { crate::say!("host KV: no VRAM for the {} MB prefill staging, prefill reads the cache over PCIe", (bk + bv) >> 20); None }
             },
             _ => None,
-        } };
+        };
         let (free1, _) = gpu.mem_info()?;
         // Past the budget the driver spills buffers to system memory: RADV then runs a long prefill slowly enough to
         // hit amdgpu's job timeout and lose the device. The check now holds the whole margin, as the backend's `alloc`
@@ -5560,7 +5571,7 @@ impl<'a> GpuModel<'a> {
         self.ensure_expert_caches_available()?;
         // A multi-row verify (MTP/draft/ngram) writes several positions without a gather; drop their cached blocks
         // before the next decode can read them. The range is widened inside `invalidate`.
-        if nt > 1 && let Some(c) = &self.offload_cache { c.invalidate(&*self.gpu, self.pos, nt)?; }
+        if nt > 1 && self.rows.is_empty() && let Some(c) = &self.offload_cache { c.invalidate(&*self.gpu, self.cur, self.pos, nt)?; }
         // A resume keeps the marks of layers that already ran; a fresh forward starts clean.
         if from.is_none() { self.lora_applied.borrow_mut().clear(); }
         let c = &self.m.cfg;
@@ -7227,7 +7238,16 @@ impl<'a> GpuModel<'a> {
                             _ => (0, 0),
                         };
                         for (r, &(sl, pos)) in self.rows.iter().enumerate() {
-                            g.attn_decode_q(at("q", r, nh * hd), kc[sl].addr(), vc[sl].addr(), if c.q_gate { at("qg", r, nh * qs) } else { 0 }, at("att", r, nh * hd),
+                            let (kca, vca) = if sel != 0 {
+                                match &self.offload_cache {
+                                    Some(c) => match c.gather(g.as_ref(), il, sl, sel + (4 * r * sst) as u64, step + 8 * r as u64)? {
+                                        Some(kv) => kv,
+                                        None => (kc[sl].addr(), vc[sl].addr()),
+                                    },
+                                    None => (kc[sl].addr(), vc[sl].addr()),
+                                }
+                            } else { (kc[sl].addr(), vc[sl].addr()) };
+                            g.attn_decode_q(at("q", r, nh * hd), kca, vca, if c.q_gate { at("qg", r, nh * qs) } else { 0 }, at("att", r, nh * hd),
                                             p("attp"), step + 8 * r as u64, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), gq_min(pos, 1), 1, 0,
                                             if sel == 0 { 0 } else { sel + (4 * r * sst) as u64 }, sst, sink_addr, win)?;
                         }
@@ -7340,7 +7360,7 @@ impl<'a> GpuModel<'a> {
                     // Inactive when paged: --kv-stream and --kv-offload are mutually exclusive.
                     let (kca, vca) = if !paged && sel != 0 && nt == 1 {
                         match &self.offload_cache {
-                            Some(c) => match c.gather(g.as_ref(), il)? {
+                            Some(c) => match c.gather(g.as_ref(), il, self.cur, sel, step)? {
                                 Some(kv) => kv,
                                 None => (kc[self.cur].addr(), vc[self.cur].addr()),
                             },
