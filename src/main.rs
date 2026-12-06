@@ -190,7 +190,7 @@ struct Engine {
     /// that continues one of them takes it back instead of prefilling it again. 0 keeps none.
     #[arg(long, default_value_t = 4096)]
     cache_ram: usize,
-    /// Keep the QSA layers' KV cache in host RAM instead of VRAM (qwen4exp on Vulkan): a context beyond VRAM.
+    /// Keep the QSA layers' KV cache in host RAM instead of VRAM (qwen4exp on Vulkan or HIP): a context beyond VRAM.
     /// `ram` reads the selected cells over PCIe; `cache` also keeps a small VRAM cache of the selected blocks.
     #[arg(long, default_value = "off", value_parser = ["off", "ram", "cache"])]
     kv_offload: String,
@@ -859,7 +859,7 @@ impl Engine {
         if !fast_cpu && let Some(n) = threads { global_pool(n); }
         let aux_heads = m.cfg.n_nextn.max(usize::from(m.cfg.dflash.is_some() || m.draft_model.is_some()));
         let Some(bk) = bk else {
-            anyhow::ensure!(self.kv_offload == "off", "--kv-offload ram needs a GPU backend (Vulkan)");
+            anyhow::ensure!(self.kv_offload == "off", "--kv-offload ram needs a GPU backend (Vulkan or HIP)");
             let (notes, _, mtp) = resolve_flags(false, self.parallel, self.mtp(), aux_heads)?;
             for n in notes { say!("{n}"); }
             self.mtp = Some(mtp);
@@ -907,7 +907,7 @@ impl Engine {
         // Refuse before a weight is uploaded, and without the generic "VRAM ran out" hint.
         if opts.kv_offload {
             anyhow::ensure!(rusting_strata::gpu_model::qsa_model(m), "--kv-offload ram: needs a QSA model (qwen4exp with indexer tensors)");
-            anyhow::ensure!(bk.len() == 1 && bk[0].host_kv(), "--kv-offload ram: the {} backend has no host KV memory (Vulkan for now)", bk[0].name());
+            anyhow::ensure!(bk.len() == 1 && bk[0].host_kv(), "--kv-offload ram: the {} backend has no host KV memory (Vulkan or HIP)", bk[0].name());
             let bytes = rusting_strata::gpu_model::kv_offload_bytes(m, bk[0].as_ref(), self.ctx) * ns;
             if self.kv_host_ram > 0 {
                 anyhow::ensure!(bytes <= self.kv_host_ram << 20, "--kv-offload ram needs {} MB of host RAM at --ctx {} x {ns} slot(s), over --kv-host-ram {} MB; lower --ctx, --parallel or --kv q8/q4, or raise --kv-host-ram", bytes >> 20, self.ctx, self.kv_host_ram);

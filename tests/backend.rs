@@ -49,12 +49,28 @@ fn host_alloc_is_readable_by_the_device() {
         g.sync().unwrap();
         assert_eq!(g.get::<f32>(&h, 0, 4).unwrap(), [2.0, 3.0, 4.0, 5.0]);
         assert!(g.put(&[0f32; 5], &h, 0).is_err(), "a copy past the end must fail");
-        // Host RAM, not the VRAM aperture (a ReBAR/SAM card offers device-local host-visible types too).
-        let (free0, _) = g.mem_info().unwrap();
-        let big = g.alloc_host(64 << 20).unwrap();
-        let (free1, _) = g.mem_info().unwrap();
-        assert!(free1 + (1 << 20) >= free0, "a 64 MB host allocation took {} MB of free VRAM", free0.saturating_sub(free1) >> 20);
-        assert!(g.get::<u8>(&big, 0, 1).unwrap()[0] == 0, "host allocation is zeroed");
+        // `dtod` reaches host memory from both sides: prefill stages a host K/V prefix into VRAM, and state can be
+        // saved back into a host buffer.
+        let d = g.zeros::<f32>(4).unwrap();
+        g.dtod(&h, 0, &d, 0, 16).unwrap();
+        g.sync().unwrap();
+        assert_eq!(g.get::<f32>(&d, 0, 4).unwrap(), [2.0, 3.0, 4.0, 5.0], "host to device copy");
+        g.dtod(&d, 0, &h, 0, 16).unwrap();
+        g.sync().unwrap();
+        assert_eq!(g.get::<f32>(&h, 0, 4).unwrap(), [2.0, 3.0, 4.0, 5.0], "device to host copy");
+        // Host RAM, not the VRAM aperture (a ReBAR/SAM card offers device-local host-visible types too). Other
+        // tests allocate VRAM concurrently, so sample a few times: one quiet measurement shows the allocation's
+        // own effect.
+        let mut best = usize::MAX;
+        for _ in 0..16 {
+            let (free0, _) = g.mem_info().unwrap();
+            let big = g.alloc_host(64 << 20).unwrap();
+            let (free1, _) = g.mem_info().unwrap();
+            assert!(g.get::<u8>(&big, 0, 1).unwrap()[0] == 0, "host allocation is zeroed");
+            best = best.min(free0.saturating_sub(free1));
+            if best <= 1 << 20 { break; }
+        }
+        assert!(best <= (1 << 20), "a 64 MB host allocation took {best} MB of free VRAM");
         assert!(g.alloc_host(usize::MAX).is_err(), "an allocation past the device limit must fail");
     }
 }

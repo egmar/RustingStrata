@@ -7597,6 +7597,130 @@ extern "C" __global__ void __launch_bounds__(1024) qsa_select(const float* score
     }
 }
 
+// ---- QSA KV block cache (`--kv-offload cache`) ----
+// `qsa_gather` plans the 4-cell blocks the indexer selected, assigns VRAM cache slots and rewrites `sel` from
+// absolute positions to cache positions; `qsa_gather_copy` moves the missed blocks from host RAM. The descriptor is
+// the one `gpu_model::kv_offload::Cache::new` writes: twelve device addresses, then six geometry fields (120 bytes,
+// std430 layout), so the same buffer drives this and the Vulkan shader pair.
+struct QsaMeta {
+    unsigned long long host_k, host_v, cache_k, cache_v, pt, owner, seen, tasks, task_n, clock, epoch, faults;
+    unsigned nbs, slots, top, sst, k_row, v_row;
+};
+static_assert(sizeof(QsaMeta) == 120, "the host writes 120 bytes of meta");
+
+#define QSA_MAXB 1024
+
+// grid = 1, block = 1024: one row (the decode path calls it for nt == 1). The selected blocks are the top blocks'
+// four cells each, in block order, plus the row's incomplete tail block.
+extern "C" __global__ void __launch_bounds__(1024) qsa_gather(const QsaMeta* mp, int* sel, const int* step) {
+    QsaMeta m = *mp;
+    __shared__ unsigned nblk, ntask, nmiss, cur, cnt, dense, epoch;
+    __shared__ unsigned blocks[QSA_MAXB], misses[QSA_MAXB];
+    unsigned tid = threadIdx.x;
+    if (tid == 0u) {
+        unsigned maxcell = m.nbs > 0u ? m.nbs * 4u - 1u : 0u;
+        cur = min((unsigned)step[0], maxcell);
+        int c0 = sel[0];
+        dense = c0 < 0 ? 1u : 0u;
+        cnt = dense != 0u ? cur + 1u : (unsigned)c0;
+        cnt = min(cnt, 65536u);
+        if (m.sst > 0u) cnt = min(cnt, m.sst - 1u);
+        unsigned* ep = (unsigned*)m.epoch;
+        epoch = ep[0] + 1u;
+        ep[0] = epoch;
+        // Four cells per selected block, then the incomplete tail: no dedup is needed.
+        unsigned nt = dense != 0u ? 0u : min(m.top, cnt / 4u);
+        nblk = dense != 0u ? (cnt + 3u) / 4u : nt + (cnt > 4u * nt ? 1u : 0u);
+        nblk = min(nblk, (unsigned)QSA_MAXB);
+        // The token written this forward may have changed a resident block: refetch it.
+        unsigned b0 = cur >> 2;
+        unsigned* pt = (unsigned*)m.pt;
+        unsigned s0 = pt[b0];
+        if (s0 != 0u) { ((unsigned*)m.owner)[s0 - 1u] = 0u; pt[b0] = 0u; }
+        nmiss = 0u;
+        ntask = 0u;
+    }
+    __syncthreads();
+    if (dense != 0u) {
+        for (unsigned j = tid; j < nblk; j += 1024u) blocks[j] = j;
+    } else {
+        unsigned nt = min(m.top, cnt / 4u);
+        for (unsigned j = tid; j < nt; j += 1024u) blocks[j] = (unsigned)sel[1u + 4u * j] >> 2;
+        if (tid == 0u && nblk > nt) blocks[nt] = (unsigned)sel[1u + 4u * nt] >> 2;
+    }
+    __syncthreads();
+    // Pin every selected block for this epoch and collect the missing ones.
+    for (unsigned j = tid; j < nblk; j += 1024u) {
+        unsigned b = blocks[j];
+        ((unsigned*)m.seen)[b] = epoch;
+        if (((unsigned*)m.pt)[b] == 0u) { unsigned o = atomicAdd(&nmiss, 1u); if (o < QSA_MAXB) misses[o] = b; }
+    }
+    __syncthreads();
+    // Only the misses need a slot; usually a handful. One thread keeps the allocation deterministic.
+    if (tid == 0u) {
+        unsigned* faults = (unsigned*)m.faults;
+        faults[1] += nblk - nmiss;  // hits
+        faults[2] += nmiss;         // misses
+        unsigned slots = min(m.slots, 4096u);
+        unsigned* clock = (unsigned*)m.clock;
+        unsigned* owner = (unsigned*)m.owner;
+        unsigned* pt = (unsigned*)m.pt;
+        unsigned* seen = (unsigned*)m.seen;
+        unsigned long long* tasks = (unsigned long long*)m.tasks;
+        unsigned n = 0u;
+        for (unsigned j = 0u; j < nmiss; j++) {
+            unsigned b = misses[j];
+            unsigned got = slots;
+            for (unsigned t = 0u; t < slots; t++) {
+                unsigned cand = clock[0];
+                clock[0] = (cand + 1u) % slots;
+                unsigned ob = owner[cand];
+                if (ob == 0u || seen[ob - 1u] != epoch) {
+                    if (ob != 0u) pt[ob - 1u] = 0u;
+                    owner[cand] = b + 1u;
+                    pt[b] = cand + 1u;
+                    got = cand;
+                    break;
+                }
+            }
+            if (got >= slots) { faults[0] = 1u; continue; }
+            tasks[n++] = (unsigned long long)b | ((unsigned long long)got << 32);
+        }
+        ((unsigned*)m.task_n)[0] = n;
+    }
+    __syncthreads();
+    // Every selected block has a slot now: rewrite the cell list to cache positions (slot * 4 + cell % 4). The copy
+    // kernel fills those slots before attention runs.
+    for (unsigned i = tid; i < cnt; i += 1024u) {
+        unsigned cell = dense != 0u ? i : (unsigned)sel[1u + i];
+        unsigned s = ((unsigned*)m.pt)[cell >> 2];
+        unsigned nc = s == 0u ? 0u : (s - 1u) * 4u + (cell & 3u);
+        sel[1u + i] = (int)nc;
+    }
+    if (tid == 0u && dense != 0u) sel[0] = (int)cnt;
+}
+
+// grid = 32, block = 256: move the blocks the plan listed (`tasks`, `task_n`) from host RAM into the VRAM cache.
+// Several blocks copy in parallel; all threads of one block copy a block at a time, in 8-byte words.
+extern "C" __global__ void qsa_gather_copy(const QsaMeta* mp) {
+    QsaMeta m = *mp;
+    unsigned nt = ((const unsigned*)m.task_n)[0];
+    unsigned nwg = gridDim.x;
+    unsigned kw = (4u * m.k_row) >> 3, vw = (4u * m.v_row) >> 3;
+    unsigned tid = threadIdx.x;
+    const unsigned long long* tasks = (const unsigned long long*)m.tasks;
+    for (unsigned t = blockIdx.x; t < nt; t += nwg) {
+        unsigned long long tk = tasks[t];
+        unsigned b = (unsigned)tk, s = (unsigned)(tk >> 32);
+        const unsigned long long* ks = (const unsigned long long*)(m.host_k + (unsigned long long)b * 4u * m.k_row);
+        unsigned long long* kd = (unsigned long long*)(m.cache_k + (unsigned long long)s * 4u * m.k_row);
+        const unsigned long long* vs = (const unsigned long long*)(m.host_v + (unsigned long long)b * 4u * m.v_row);
+        unsigned long long* vd = (unsigned long long*)(m.cache_v + (unsigned long long)s * 4u * m.v_row);
+        for (unsigned w = tid; w < kw; w += 256u) kd[w] = ks[w];
+        for (unsigned w = tid; w < vw; w += 256u) vd[w] = vs[w];
+    }
+}
+
 // ---- CPU decode attention over a host-RAM KV cache (src/host_attn.rs), through a mapped mailbox ----
 // ha_post copies the queries and positions into mapped memory, then raises the request (word 0) with a fresh
 // sequence number and the layer's context address (words 4-5). The CPU worker spins on it, computes, writes the
