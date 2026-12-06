@@ -5,7 +5,7 @@ layout(local_size_x = 1024) in;
 // QSA KV block-cache plan (`--kv-offload cache`): build the selected 4-cell block list, assign cache slots to the
 // missing blocks (the page table `pt`), and rewrite `sel` from absolute positions to cache positions. The copy
 // kernel then moves the missed blocks from host RAM. One workgroup, one row (the decode path calls it for nt == 1).
-layout(push_constant) uniform P { Meta meta; } p;
+layout(push_constant) uniform P { Meta meta; U64 sel; I32 step; } p;
 
 shared uint nblk, ntask, nmiss, cur, cnt, dense, epoch;
 shared uint blocks[MAXB], misses[MAXB];
@@ -15,8 +15,8 @@ void main() {
     Meta m = p.meta;
     if (tid == 0u) {
         uint maxcell = m.nbs > 0u ? m.nbs * 4u - 1u : 0u;
-        cur = min(uint(I32(m.step).v[0]), maxcell);
-        int c0 = I32(m.sel).v[0];
+        cur = min(uint(I32(p.step).v[0]), maxcell);
+        int c0 = I32(p.sel).v[0];
         dense = c0 < 0 ? 1u : 0u;
         cnt = dense != 0u ? cur + 1u : uint(c0);
         cnt = min(cnt, 65536u);
@@ -40,8 +40,8 @@ void main() {
         for (uint j = tid; j < nblk; j += 1024u) blocks[j] = j;
     } else {
         uint nt = min(m.top, cnt / 4u);
-        for (uint j = tid; j < nt; j += 1024u) blocks[j] = uint(I32(m.sel).v[1u + 4u * j]) >> 2;
-        if (tid == 0u && nblk > nt) blocks[nt] = uint(I32(m.sel).v[1u + 4u * nt]) >> 2;
+        for (uint j = tid; j < nt; j += 1024u) blocks[j] = uint(I32(p.sel).v[1u + 4u * j]) >> 2;
+        if (tid == 0u && nblk > nt) blocks[nt] = uint(I32(p.sel).v[1u + 4u * nt]) >> 2;
     }
     barrier();
     // Pin every selected block for eviction, and collect the missing ones in parallel.
@@ -80,10 +80,10 @@ void main() {
     // Every selected block has a slot now: rewrite the cell list to cache positions (slot * 4 + cell % 4). The
     // copy kernel fills those slots before attention runs.
     for (uint i = tid; i < cnt; i += 1024u) {
-        uint cell = dense != 0u ? i : uint(I32(m.sel).v[1u + i]);
+        uint cell = dense != 0u ? i : uint(I32(p.sel).v[1u + i]);
         uint s = U32(m.pt).v[cell >> 2];
         uint nc = s == 0u ? 0u : (s - 1u) * 4u + (cell & 3u);
-        I32(m.sel).v[1u + i] = int(nc);
+        I32(p.sel).v[1u + i] = int(nc);
     }
-    if (tid == 0u && dense != 0u) I32(m.sel).v[0] = int(cnt);
+    if (tid == 0u && dense != 0u) I32(p.sel).v[0] = int(cnt);
 }
