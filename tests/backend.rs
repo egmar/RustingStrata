@@ -354,3 +354,37 @@ fn gemm_speed() {
         }
     }
 }
+
+/// One DeltaNet state update (`deltanet_seq`, t = 1) at Qwen4's shape (`--ignored`): the state is read and written
+/// whole, the same work the decode path does for 30 layers a token.
+#[test]
+#[ignore]
+fn deltanet_speed() {
+    const NK: usize = 16;
+    const NV: usize = 32;
+    const DK: usize = 128;
+    const DV: usize = 256;
+    const ILV: bool = true;
+    let ych = 2 * NK * DK + NV * DV;
+    for (bk, g) in common::backends() {
+        let y = common::up(&*g, &vec![0.01f32; ych]);
+        let beta = common::up(&*g, &vec![0.5f32; NV]);
+        let ggate = common::up(&*g, &vec![-0.1f32; NV]);
+        let o = g.zeros::<f32>(NV * DV).unwrap();
+        // One state a Qwen4 layer, as the model's 30 DeltaNet layers cycle through their states every token.
+        let states: Vec<rusting_strata::backend::Buf> = (0..30).map(|_| g.zeros::<f32>(NV * DV * DK).unwrap()).collect();
+        let run = || {
+            for s in &states {
+                g.deltanet(y.addr(), s.addr(), beta.addr(), ggate.addr(), 0, 0, o.addr(), NK, NV, ILV, DK, DV, 1.0, 1, ych, 0, 0).unwrap();
+            }
+        };
+        for _ in 0..2 { run(); }
+        g.sync().unwrap();
+        let it = 6;
+        let t0 = std::time::Instant::now();
+        for _ in 0..it { run(); }
+        g.sync().unwrap();
+        let us = t0.elapsed().as_secs_f64() * 1e6 / (it * states.len()) as f64;
+        println!("deltanet_speed {bk}: {us:7.1} us a layer, {:.0} GB/s of state traffic over 30 states", 2.0 * 4.0 * (NV * DV * DK) as f64 / (us * 1e3));
+    }
+}

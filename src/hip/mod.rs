@@ -29,6 +29,9 @@ static NO_GRAPH: LazyLock<bool> = LazyLock::new(|| {
 static TRACE: LazyLock<bool> = LazyLock::new(|| std::env::var_os("STRATA_HIP_TRACE").is_some());
 /// The CU counts of the devices opened so far, by index: the dense GEMV sizes its launch by its own device's.
 static N_CU: std::sync::RwLock<Vec<usize>> = std::sync::RwLock::new(Vec::new());
+/// `STRATA_HIP_TIME`: time every launch with events and print the per-kernel totals at exit (debugging: it waits
+/// after each launch, so it measures kernels, not throughput). Pair with `STRATA_HIP_GRAPH=0`.
+static TIME: LazyLock<bool> = LazyLock::new(|| std::env::var_os("STRATA_HIP_TIME").is_some());
 
 mod ffi;
 
@@ -97,6 +100,8 @@ pub struct Gpu {
     q8: Mutex<(Buf, Option<[u64; 4]>)>,
     /// Pinned host RAM the device reads over PCIe works here (`alloc_host`, `--kv-offload`).
     host_kv: bool,
+    /// `STRATA_HIP_TIME`: per-kernel GPU time, printed when the handle drops.
+    timing: Mutex<Option<Timing>>,
 }
 
 // The HIP handles are raw pointers but the runtime is thread-safe for the calls the backend makes, and `Backend`
@@ -521,6 +526,7 @@ impl Gpu {
         // `--kv-offload` needs host RAM the card reads over PCIe: probe it once, so a failure refuses the flag
         // with a clear message instead of failing a large cache allocation later.
         let host_kv = alloc_host_buf(&hip, 4096).is_ok();
+        let timing = if *TIME { Some(Timing::new(&hip)?) } else { None };
         let sms = hip.attribute(ffi::ATTR_MULTIPROCESSOR_COUNT, device as i32).unwrap_or(16).max(1) as usize;
         let wm = hip_wmma && wmma_arch(&arch);
         let (mla_wmma, idx_wmma) = (wm && std::env::var_os("STRATA_MLA_SIMT").is_none(), wm && std::env::var("STRATA_IDX_WMMA").is_ok_and(|v| v == "1"));
@@ -532,7 +538,7 @@ impl Gpu {
         if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
         Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, sms, mla_wmma, idx_wmma, am: am_buf,
                  graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
-                 q8: Mutex::new((q8, None)), host_kv })
+                 q8: Mutex::new((q8, None)), host_kv, timing: Mutex::new(timing) })
     }
 
     pub fn arch(&self) -> &str { &self.arch }
@@ -541,12 +547,30 @@ impl Gpu {
     pub fn launch(&self, name: &str, c: LaunchConfig, args: &mut [&mut dyn Any]) -> anyhow::Result<()> {
         let f = *self.fns.get(name).ok_or_else(|| anyhow::anyhow!("HIP kernel {name} is not loaded"))?;
         if *TRACE { eprintln!("hip launch {name} grid {:?} block {:?} smem {}", c.grid_dim, c.block_dim, c.shared_mem_bytes); }
+        // `STRATA_HIP_TIME`: time the kernel with events. A graph replays without going through here, so pair it
+        // with `STRATA_HIP_GRAPH=0`; the wait after each launch serializes the run.
+        let timed = if *TIME && !self.capturing() {
+            let mut t = self.timing.lock().unwrap();
+            let t = t.as_mut().expect("STRATA_HIP_TIME");
+            t.start.record(self.stream)?;
+            true
+        } else { false };
         let mut params: Vec<*mut c_void> = args.iter_mut().map(|a| (*a as *mut dyn Any).cast::<c_void>()).collect();
         let r = unsafe {
             (self.hip.launch)(f, c.grid_dim.0, c.grid_dim.1, c.grid_dim.2, c.block_dim.0, c.block_dim.1, c.block_dim.2,
                               c.shared_mem_bytes, self.stream, params.as_mut_ptr(), std::ptr::null_mut())
         };
         if r != ffi::HIP_SUCCESS { bail!("{}: {}", name, self.hip.err(r)) }
+        if timed {
+            let mut t = self.timing.lock().unwrap();
+            let t = t.as_mut().unwrap();
+            t.end.record(self.stream)?;
+            t.end.sync()?;
+            let ms = t.start.elapsed(&t.end)?;
+            let e = t.total.entry(name.to_string()).or_insert((0.0, 0));
+            e.0 += ms;
+            e.1 += 1;
+        }
         // `STRATA_HIP_SYNC`: wait after every launch, so a hardware exception or bad argument names the kernel that
         // raised it instead of the sync at the end of the pass. Debugging only: no overlap and no graphs.
         if *SYNC_EACH {
@@ -901,6 +925,7 @@ impl Drop for Gpu {
     /// Unlock what `pin_host` locked, before the mapping it belongs to goes.
     fn drop(&mut self) {
         let _ = self.wait();
+        if let Some(t) = self.timing.lock().unwrap().as_ref() { t.report() }
         for &(s, _, _) in self.pinned.read().unwrap().iter() { unsafe { (self.hip.host_unregister)(s as *mut c_void) }; }
     }
 }
@@ -914,8 +939,48 @@ impl Event {
         hip.check(unsafe { (hip.event_create)(&mut ev, ffi::EVENT_DISABLE_TIMING) }, "hipEventCreate")?;
         Ok(Event { hip: hip.clone(), ev })
     }
+    /// An event with timing enabled (`STRATA_HIP_TIME`).
+    fn new_timed(hip: &Arc<ffi::Hip>) -> anyhow::Result<Event> {
+        let mut ev: ffi::Event = std::ptr::null_mut();
+        hip.check(unsafe { (hip.event_create)(&mut ev, 0) }, "hipEventCreate(timed)")?;
+        Ok(Event { hip: hip.clone(), ev })
+    }
     fn record(&self, stream: ffi::Stream) -> anyhow::Result<()> {
         self.hip.check(unsafe { (self.hip.event_record)(self.ev, stream) }, "hipEventRecord")
+    }
+    fn sync(&self) -> anyhow::Result<()> {
+        self.hip.check(unsafe { (self.hip.event_sync)(self.ev) }, "hipEventSynchronize")
+    }
+    /// Milliseconds from this event to `end` (both recorded and completed).
+    fn elapsed(&self, end: &Event) -> anyhow::Result<f64> {
+        let mut ms = 0f32;
+        self.hip.check(unsafe { (self.hip.event_elapsed)(&mut ms, self.ev, end.ev) }, "hipEventElapsedTime")?;
+        Ok(ms as f64)
+    }
+}
+
+/// Per-kernel GPU time for `STRATA_HIP_TIME`: kernel name -> (total ms, launches).
+struct Timing {
+    start: Event,
+    end: Event,
+    total: HashMap<String, (f64, usize)>,
+}
+
+impl Timing {
+    fn new(hip: &Arc<ffi::Hip>) -> anyhow::Result<Timing> {
+        Ok(Timing { start: Event::new_timed(hip)?, end: Event::new_timed(hip)?, total: HashMap::new() })
+    }
+
+    /// Print the slowest kernels, most time first. Called when the handle drops.
+    fn report(&self) {
+        let mut v: Vec<(&String, &(f64, usize))> = self.total.iter().collect();
+        v.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+        let sum: f64 = v.iter().map(|(_, e)| e.0).sum();
+        let calls: usize = v.iter().map(|(_, e)| e.1).sum();
+        eprintln!("hip time: {:.1} ms in {calls} launches", sum);
+        for (name, (ms, n)) in v.iter().take(100) {
+            eprintln!("hip time {name:32} {ms:9.3} ms {n:7} x {:8.2} us", ms * 1000.0 / *n as f64);
+        }
     }
 }
 
@@ -1119,6 +1184,7 @@ impl Backend for Gpu {
             moe_plan: Default::default(),
             q8: Mutex::new((alloc_raw(&self.hip, 1)?, None)),
             host_kv: self.host_kv,
+            timing: Mutex::new(if *TIME { Some(Timing::new(&self.hip)?) } else { None }),
         }))
     }
 

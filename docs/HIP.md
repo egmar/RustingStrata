@@ -7,23 +7,34 @@ The Vulkan backend on AMD cards is in [AMD.md](AMD.md). The tested cards are in 
 
 ## Requirements
 
-- A ROCm runtime with hiprtc: `libamdhip64.so` and `libhiprtc.so`.
+- A ROCm runtime with hiprtc: `libamdhip64.so` and `libhiprtc.so` on Linux, `amdhip64_*.dll` and `hiprtc*.dll` on
+  Windows (TheRock's names carry the version, for example `amdhip64_7.dll` and `hiprtc0717.dll`).
 - An RDNA card (wave32, gfx10+).
 - For the matrix cores: a gfx11 or gfx12 target. Other targets run the slower CUDA-core paths.
 
 You do not need `hipcc`, ROCm headers or a C++ build step. `cargo build --release` is the whole build. hiprtc compiles
 the kernels at run time. The result is cached in `$XDG_CACHE_HOME/rusting_strata/<hash>.amdgcn`.
 
-RustingStrata looks for the two libraries on the loader path, then in `/opt/rocm/lib`, `/usr/lib/x86_64-linux-gnu`
-and `/usr/local/lib`. It also tries the names that end in `.so.7` and `.so.6`.
-On Windows it looks for the HIP SDK's `amdhip64_7.dll` (or `_6`) and `hiprtc0702.dll` (down to `0601`) on
-`PATH`, then in `%HIP_PATH%\bin`. Windows is untested.
+RustingStrata looks for the two libraries on the loader path; then, for each of `ROCM_PATH`, `HIP_PATH`, `ROCM_HOME`
+and `HIP_ROOT`, in `<root>/bin` and `<root>/lib` (a TheRock tree lays `bin`, `lib` and `include` out this way). It also
+tries the Linux names that end in `.so.7` and `.so.6` and the usual `/opt/rocm`/`/usr/lib` directories, and scans those
+`bin`/`lib` directories for a versioned `hiprtc*.dll`/`amdhip64*.dll` the fixed list cannot know. On Windows the
+loaded module's own directory joins the dependency search, so a TheRock tree works without adding `bin` to `PATH`.
+To point at an install somewhere else:
+
+```powershell
+$env:HIP_PATH = 'D:\Tools\AMD\TheRock'
+# or name the two libraries directly:
+$env:STRATA_HIP = 'D:\Tools\AMD\TheRock\bin\amdhip64_7.dll'
+$env:STRATA_HIPRTC = 'D:\Tools\AMD\TheRock\bin\hiprtc0717.dll'
+```
 
 | Variable | What it does |
 |---|---|
-| `STRATA_HIP` | Path or name of `libamdhip64.so`. Replaces the search. |
-| `STRATA_HIPRTC` | Path or name of `libhiprtc.so`. Replaces the search. |
+| `STRATA_HIP` | Path or name of the HIP runtime (`libamdhip64.so`, `amdhip64_7.dll`). Replaces the search. |
+| `STRATA_HIPRTC` | Path or name of hiprtc (`libhiprtc.so`, `hiprtc0717.dll`). Replaces the search. |
 | `STRATA_HIP_ARCH` | The card's `gfx` target, for example `gfx1201`. Default: read from the driver. |
+| `HIP_PATH` / `ROCM_PATH` | Prefix of a ROCm or TheRock install: libraries in `bin`/`lib`, headers in `include`. |
 
 ## Run
 
@@ -42,8 +53,15 @@ output names the card: `hip: <card> (<gfx>, wave32, <N> B shared memory a block)
 
 HIP runs everything the Vulkan backend runs.
 
-- Models tried: Qwen3.6-35B-A3B, Ornith-1.5-35B-A3B, Qwen3.5-9B (dense), Qwen3.8-27B (dense), Qwen4-35B-A3B,
-  GigaChat 4 37B-A4B and Inkling 2 Mini.
+- `--kv-offload ram|cache` (Qwen4/QSA): the QSA layers' K/V lives in pinned host RAM the kernels read over PCIe;
+  `cache` also keeps the indexer's selected 4-cell blocks in a small VRAM cache. One GPU and `--parallel N` work as
+  on Vulkan. The host copy is `hipHostMalloc` mapped memory, so it is limited by RAM, not VRAM. At 16K on the RX
+  7900 XTX (Qwen4 IQ4_XS, q8, 16K prefill + 256-token decode), HIP prefills about 10% faster than Vulkan but decodes
+  Qwen4 about 36% slower (85.7 vs 133.9 tok/s in VRAM); offload costs 1-8% of decode and leaves prefill unchanged.
+  Decode varies by up to ~10% between processes on this driver, so read that row as representative. See
+  [USAGE.md](USAGE.md#kv-offload-qsa) for the table.
+- Models tried: Qwen3.6-35B-A3B, Ornith-1.5-35B-A3B, Qwen3.5-9B (dense), Qwen3.8-27B (dense), GigaChat 4 37B-A4B,
+  Inkling 2 Mini and Qwen4-35B-A3B (QSA).
 - `serve`, checked on Qwen3.5-9B: `GET /v1/models`, chat completions with and without `stream: true`, and the prompt
   cache across turns (`prompt_tokens_details.cached_tokens` on a follow-up request).
 

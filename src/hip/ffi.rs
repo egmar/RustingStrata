@@ -25,7 +25,9 @@ pub const MEMCPY_D2D: c_int = 3;
 pub const HOST_MALLOC_PORTABLE: u32 = 1;
 pub const HOST_MALLOC_MAPPED: u32 = 2;
 pub const HOST_REGISTER_PORTABLE: u32 = 1;
-/// `hipHostRegisterMapped` (bit 1): the pages get a device address `hipHostGetDevicePointer` returns.
+/// `hipHostRegisterMapped` (bit 1): the pages get a device address `hipHostGetDevicePointer` returns. HIP's host
+/// KV uses `hipHostMalloc` mapped memory (`alloc_host_buf`), so this stays only for a `hipHostRegister` caller.
+#[allow(dead_code)]
 pub const HOST_REGISTER_MAPPED: u32 = 2;
 pub const HOST_REGISTER_READ_ONLY: u32 = 8;
 pub const EVENT_DISABLE_TIMING: u32 = 2;
@@ -93,6 +95,7 @@ const HIP_NAMES: &[&str] = if cfg!(windows) { &["amdhip64_7.dll", "amdhip64_6.dl
 const HIPRTC_NAMES: &[&str] = if cfg!(windows) {
     &["hiprtc0702.dll", "hiprtc0701.dll", "hiprtc0700.dll", "hiprtc0605.dll", "hiprtc0604.dll", "hiprtc0603.dll", "hiprtc0602.dll", "hiprtc0601.dll"]
 } else { &["libhiprtc.so", "libhiprtc.so.7", "libhiprtc.so.6"] };
+
 
 pub const BLAS_OP_N: c_int = 111;
 pub const BLAS_OP_T: c_int = 112;
@@ -236,6 +239,7 @@ pub struct Hip {
     pub event_create: unsafe extern "C" fn(*mut Event, u32) -> c_int,
     pub event_record: unsafe extern "C" fn(Event, Stream) -> c_int,
     pub event_sync: unsafe extern "C" fn(Event) -> c_int,
+    pub event_elapsed: unsafe extern "C" fn(*mut f32, Event, Event) -> c_int,
     pub event_destroy: unsafe extern "C" fn(Event) -> c_int,
     pub stream_wait_event: unsafe extern "C" fn(Stream, Event, u32) -> c_int,
     pub host_malloc: unsafe extern "C" fn(*mut *mut c_void, usize, u32) -> c_int,
@@ -299,6 +303,7 @@ impl Hip {
             event_create: g!("hipEventCreateWithFlags"),
             event_record: g!("hipEventRecord"),
             event_sync: g!("hipEventSynchronize"),
+            event_elapsed: g!("hipEventElapsedTime"),
             event_destroy: g!("hipEventDestroy"),
             stream_wait_event: g!("hipStreamWaitEvent"),
             host_malloc: g!("hipHostMalloc"),

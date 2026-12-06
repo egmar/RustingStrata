@@ -282,7 +282,7 @@ blocks they wrote, so the next decode refills them.
   | Backend | In VRAM (prefill / decode) | `ram` | `cache` |
   |---|---|---|---|
   | Vulkan | 2275 / 133.9 | 2275 / 118.9 | 2283 / 117.6 |
-  | HIP | 2499 / 82.5 | 2522 / 76.1 | 2513 / 78.1 |
+  | HIP | 2529 / 85.7 | 2500 / 78.5 | 2498 / 84.9 |
 
   At 8K (64-token decode, 3 reps) Vulkan measures 2638 / 133.8 in VRAM, 2598 / 118.9 with `ram` and 2630 / 119.8
   with `cache`. At 16K the block cache hits ~83% of the selected blocks (89-96% cold/warm at 8K); it stays within a
