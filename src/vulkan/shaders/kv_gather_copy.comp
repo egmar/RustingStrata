@@ -1,0 +1,25 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+#include "kv_gather_common.glsl"
+// QSA KV block-cache copy (`--kv-offload cache`): move the blocks the plan kernel listed (`tasks`, `task_n`) from
+// host RAM into the VRAM cache. Several workgroups, so a handful of misses are copied in parallel; all threads of a
+// workgroup copy one block at a time, in 8-byte words.
+layout(push_constant) uniform P { Meta meta; } p;
+void main() {
+    Meta m = p.meta;
+    uint nt = U32(m.task_n).v[0];
+    uint nwg = gl_NumWorkGroups.x;
+    uint kw = (4u * m.k_row) >> 3, vw = (4u * m.v_row) >> 3;
+    uint tid = gl_LocalInvocationID.x;
+    for (uint t = gl_WorkGroupID.x; t < nt; t += nwg) {
+        uint64_t tk = U64(m.tasks).v[t];
+        uint b = uint(tk), s = uint(tk >> 32);
+        uint64_t ks = m.host_k + uint64_t(b) * 4u * m.k_row;
+        uint64_t kd = m.cache_k + uint64_t(s) * 4u * m.k_row;
+        uint64_t vs = m.host_v + uint64_t(b) * 4u * m.v_row;
+        uint64_t vd = m.cache_v + uint64_t(s) * 4u * m.v_row;
+        for (uint w = tid; w < kw; w += 256u) U64(kd).v[w] = U64(ks).v[w];
+        for (uint w = tid; w < vw; w += 256u) U64(vd).v[w] = U64(vs).v[w];
+    }
+}
