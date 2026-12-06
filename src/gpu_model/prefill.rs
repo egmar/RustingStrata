@@ -527,6 +527,8 @@ impl GpuModel<'_> {
         use crate::backend::ATT_SPLITS;
         let (cap, max) = (self.batch_cap(), self.bt.as_ref().map_or(0, |b| b.rows));
         anyhow::ensure!((1..=cap).contains(&jobs.len()), "prefill_slots: {} prompts, {cap} at most", jobs.len());
+        // Prefill rewrites the host K/V in ranges; the block cache's per-step invalidation does not cover that.
+        if let Some(c) = &self.offload_cache { c.clear(&*self.gpu)?; }
         let dense = self.bt.as_ref().is_some_and(|b| b.dense);
         // Rows of three phases: up to `sys`, up to `keep`, the rest. A model without recurrent state runs them as one
         // (a saved state is a position, and the forwards write its KV); else a phase's forwards end where the
@@ -1005,7 +1007,8 @@ impl GpuModel<'_> {
                     };
                     let sink_addr = sink.as_ref().map_or(0, |s| s.ptr);
                     let (kca, vca) = match &self.kv_stage {
-                        Some((sk, sv)) if crate::host_attn::on_host(il) => {
+                        Some((sk, sv)) if crate::host_attn::on_host(il)
+                            || (self.kv_offload && matches!(&ly.mixer, Mixer::Attn { qsa: Some(_), .. })) => {
                             let bytes = (g.kv_words((self.pos + t) * kv) * 2).min(sk.len());
                             g.dtod(&kc[self.cur], 0, sk, 0, bytes)?;
                             g.dtod(&vc[self.cur], 0, sv, 0, bytes)?;

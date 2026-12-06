@@ -136,15 +136,15 @@ fn qsa_cache_gather_translates_and_copies() {
         g.put(&[-1i32], &sel, 0).unwrap(); // dense row
         let step = g.zeros::<i32>(2).unwrap();
         g.put(&[5i32, 0], &step, 0).unwrap();
-        let meta = g.zeros::<u8>(136).unwrap();
+        let meta = g.zeros::<u8>(120).unwrap();
         let mut bytes = Vec::new();
         for a in [hk.addr(), hv.addr(), ck.addr(), cv.addr(), pt.addr(), owner.addr(), seen.addr(), tasks.addr(),
-                  task_n.addr(), clock.addr(), epoch.addr(), faults.addr(), sel.addr(), step.addr()] {
+                  task_n.addr(), clock.addr(), epoch.addr(), faults.addr()] {
             bytes.extend_from_slice(&a.to_le_bytes());
         }
         for x in [nbs, slots, top, sst, k_row, v_row] { bytes.extend_from_slice(&(x as u32).to_le_bytes()); }
         g.put(&bytes, &meta, 0).unwrap();
-        assert!(g.qsa_cache(meta.addr()).unwrap());
+        assert!(g.qsa_cache(meta.addr(), sel.addr(), step.addr()).unwrap());
         g.sync().unwrap();
         let sel_v = g.get::<i32>(&sel, 0, 7).unwrap();
         assert_eq!(sel_v[0], 6, "{bk}: dense row expands to 6 cells");
@@ -166,7 +166,7 @@ fn qsa_cache_gather_translates_and_copies() {
             g.graph(0x5151, &mut || {
                 for b in [&pt, &owner, &seen, &task_n, &clock, &epoch, &faults] { g.memset(b)?; }
                 g.dtod(&sel_reset, 0, &sel, 0, 64)?;
-                g.qsa_cache(meta.addr())?;
+                g.qsa_cache(meta.addr(), sel.addr(), step.addr())?;
                 Ok(())
             }).unwrap();
             g.sync().unwrap();

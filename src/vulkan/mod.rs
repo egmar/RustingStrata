@@ -1815,7 +1815,7 @@ impl Backend for Vk {
         self.run("qsa_score", &[], [64, rows.div_ceil(8), 1], &[&q, &pool, &score, &step, &(r0 as i32), &(rows as u32), &(nbs as u32), &(top as u32)])?;
         self.run("qsa_select", &[], [rows, 1, 1], &[&score, &sel, &mask, &step, &(r0 as i32), &(nbs as u32), &(top as u32), &(sst as u32), &(mw as u32)])
     }
-    fn qsa_cache(&self, meta: u64) -> anyhow::Result<bool> {
+    fn qsa_cache(&self, meta: u64, sel: u64, step: u64) -> anyhow::Result<bool> {
         // The plan kernel reads `kv_store`'s rows and `qsa_select`'s cell list; inside a graph those dispatches may
         // be in a batch whose barrier has not been recorded yet. Order them explicitly, then the copy and the
         // attention that follows.
@@ -1824,7 +1824,7 @@ impl Backend for Vk {
             let cb = self.0.cb(&mut st)?;
             self.0.barrier(cb, false);
         }
-        self.run("kv_gather", &[], [1, 1, 1], &[&meta])?;
+        self.run("kv_gather", &[], [1, 1, 1], &[&meta, &sel, &step])?;
         {
             let mut st = self.0.st();
             let cb = self.0.cb(&mut st)?;

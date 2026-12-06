@@ -271,14 +271,16 @@ same blocks, so most reads hit VRAM; the rest are copied from host RAM inside th
 the indexer budget in VRAM (`--kv-vram-tokens`). Multi-row draft verify steps read host RAM and invalidate the
 blocks they wrote, so the next decode refills them.
 
-- Qwen4 (`qwen4exp`) on Vulkan only for now; one slot and one GPU. It is refused on dense models and with
-  `STRATA_KV_HOST`.
+- Qwen4 (`qwen4exp`) on Vulkan only for now. One GPU; `--parallel N` works and keeps a host K/V (and, with
+  `cache`, a block cache) per slot. A multi-GPU split is refused, as is `STRATA_KV_HOST`.
+- Prefill copies one layer's host prefix into a small VRAM staging pair when it fits (about one layer's K/V for
+  `--ctx`); if VRAM is short it reads the host cache over PCIe (`STRATA_HA_NO_STAGE` disables the staging).
 - `--kv q8` is recommended: at 1M context ten QSA layers take about 11 GB of host RAM with q8, 21 GB with f16.
-- `ram` reads every selected cell over PCIe and is slower. On an RX 7900 XTX at 16K (Qwen4-35B-A3B IQ4_XS, q8,
-  64-token decode) in-VRAM decodes 133.8 tok/s, `ram` 118.9 and `cache` 114.1. The block cache hits 96.3%, but on
-  this card the gather costs about what the host reads it saves, so `ram` is the recommended mode for now; `cache`
-  may win where PCIe reads are relatively more expensive. Output is unchanged in both modes (the same values are
-  read, only from another memory).
+- `ram` reads every selected cell over PCIe and is slower to decode. On an RX 7900 XTX at 8K (Qwen4-35B-A3B IQ4_XS,
+  q8, 64-token decode, 3 reps): in-VRAM decodes 133.8 tok/s, `ram` 118.9 and `cache` 119.8; prefill is
+  2638/2598/2630 tok/s. The block cache hits 89-96% (cold/warm), but does not beat `ram` on this card, so `ram` is
+  the recommended mode for now; `cache` may win where PCIe reads are relatively more expensive. Output is unchanged
+  in both modes (the same values are read, only from another memory).
 - `--cache-ram` parking copies the K/V into ordinary host memory, so long contexts will not park until that is
   reworked; set `--cache-ram 0` if the duplicate memory matters.
 

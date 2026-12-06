@@ -986,6 +986,125 @@ fn qwen4exp_qsa_offload_matches_vram() {
 }
 
 
+/// Parking and unparking a QSA conversation whose K/V is in host RAM (`--cache-ram`): the reused prefix must give
+/// exactly the fresh prefill's logits, and the block cache is cleared on unpark.
+#[test]
+fn qwen4exp_qsa_offload_park_matches_fresh() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::qwen4_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let mut m = Model::load(&g).unwrap();
+    m.cfg.idx_top_k = 8;
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let h1 = tok.encode("The river bends twice before the old mill, where the miller keeps a ledger of every sack of grain.").unwrap();
+    let h2 = tok.encode("def fib(n):\n    return n if n < 2 else fib(n - 1) + fib(n - 2)").unwrap();
+    let tail = tok.encode(" and").unwrap();
+    let run = |gpu: &dyn rusting_strata::backend::Backend, opts: LoadOpts| {
+        gpu.graph_clear().unwrap();
+        let mut gm = GpuModel::load_opts(&m, gpu.share().unwrap(), 256, 64, 512 << 20, 0, opts).unwrap();
+        gm.adapt_every = 0;
+        gm.cache_ram = 1 << 30;
+        let fresh = |gm: &mut GpuModel, parts: &[&[u32]]| {
+            gm.reset().unwrap();
+            parts.iter().map(|p| gm.prefill(p).unwrap()).last().unwrap()
+        };
+        let p1 = [&h1[..], &tail[..]].concat();
+        let want = fresh(&mut gm, &[&h1[..], &tail[..]]);
+        let (got, r) = gm.prefill_cached(&p1, 0, h1.len()).unwrap();
+        assert_eq!((r, &got), (0, &want));
+        let p2 = [&h2[..], &tail[..]].concat();
+        let _ = gm.prefill_cached(&p2, 0, h2.len()).unwrap(); // parks p1
+        let (got, r) = gm.prefill_cached(&p1, 0, h1.len()).unwrap();
+        assert_eq!(r, h1.len(), "parked prefix reused");
+        assert_eq!(&got, &want, "parked logits");
+    };
+    for (bk, gpu) in common::backends() {
+        if !gpu.host_kv() { eprintln!("SKIP: {bk} has no host KV memory"); continue; }
+        eprintln!("backend {bk}");
+        run(gpu.as_ref(), LoadOpts::default());
+        run(gpu.as_ref(), LoadOpts { kv_offload: true, ..Default::default() });
+        run(gpu.as_ref(), LoadOpts { kv_offload: true, kv_cache: true, ..Default::default() });
+    }
+}
+
+/// The multi-row verify path (loaded with its MTP head): it reads the host K/V directly and invalidates the blocks it
+/// wrote, so offload and cache logits must equal the in-VRAM ones.
+#[test]
+fn qwen4exp_qsa_offload_verify_matches_vram() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::qwen4_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let mut m = Model::load(&g).unwrap();
+    m.cfg.idx_top_k = 8;
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let ids = tok.encode("The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. \
+        Once upon a time, in a small village").unwrap();
+    let run = |gpu: &dyn rusting_strata::backend::Backend, opts: LoadOpts| -> Vec<Vec<f32>> {
+        gpu.graph_clear().unwrap();
+        let mut gm = GpuModel::load_opts(&m, gpu.share().unwrap(), 256, 64, 512 << 20, 1, opts).unwrap();
+        gm.reset().unwrap();
+        let n = ids.len().min(gm.tmax());
+        gm.verify(&ids[..n]).unwrap()
+    };
+    for (bk, gpu) in common::backends() {
+        if !gpu.host_kv() { eprintln!("SKIP: {bk} has no host KV memory"); continue; }
+        eprintln!("backend {bk}");
+        let want = run(gpu.as_ref(), LoadOpts::default());
+        let ram = run(gpu.as_ref(), LoadOpts { kv_offload: true, ..Default::default() });
+        assert_eq!(want, ram, "{bk}: offloaded verify must equal the in-VRAM one");
+        let cached = run(gpu.as_ref(), LoadOpts { kv_offload: true, kv_cache: true, ..Default::default() });
+        assert_eq!(want, cached, "{bk}: cached verify must equal the in-VRAM one");
+    }
+}
+
+/// Two slots decoded together (`step_rows`) with `--parallel`-style host KV and block caches match the in-VRAM
+/// slots exactly: the same kernels see the same values, only in another memory.
+#[test]
+fn qwen4exp_qsa_offload_slots_match_vram() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::qwen4_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let mut m = Model::load(&g).unwrap();
+    m.cfg.idx_top_k = 8;
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let ids: Vec<Vec<u32>> = [
+        "The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. Once upon a time",
+        "def fib(n):\n    return n if n < 2 else fib(n - 1) + fib(n - 2)\n\nfor i in range(10): print(fib(i))",
+    ].iter().map(|s| tok.encode(s).unwrap()).collect();
+    let script: [&[usize]; 6] = [&[0, 1], &[0, 1], &[0], &[1], &[0, 1], &[0, 1]];
+    let run = |gpu: &dyn rusting_strata::backend::Backend, opts: LoadOpts| -> Vec<Vec<Vec<f32>>> {
+        // Sequential loads share this backend; its recorded graphs refer to the previous model's buffers.
+        gpu.graph_clear().unwrap();
+        let mut gm = GpuModel::load_slots_opts(&m, gpu.share().unwrap(), 256, 64, 512 << 20, 2, opts).unwrap();
+        gm.adapt_every = 0;
+        let mut next = [0u32; 2];
+        let mut out = vec![vec![]; 2];
+        for s in 0..2 {
+            gm.use_slot(s);
+            gm.reset().unwrap();
+            let l = gm.prefill(&ids[s]).unwrap();
+            next[s] = ops::argmax(&l) as u32;
+        }
+        for rows in script {
+            let rl: Vec<(usize, u32, bool)> = rows.iter().map(|&s| (s, next[s], true)).collect();
+            for (&(s, ..), (t, l)) in rl.iter().zip(gm.step_rows(&rl).unwrap()) {
+                next[s] = t;
+                out[s].push(l);
+            }
+        }
+        out
+    };
+    for (bk, gpu) in common::backends() {
+        if !gpu.host_kv() { eprintln!("SKIP: {bk} has no host KV memory"); continue; }
+        eprintln!("backend {bk}");
+        let want = run(gpu.as_ref(), LoadOpts::default());
+        let ram = run(gpu.as_ref(), LoadOpts { kv_offload: true, ..Default::default() });
+        assert_eq!(want, ram, "{bk}: offloaded slots must equal the in-VRAM ones");
+        let cached = run(gpu.as_ref(), LoadOpts { kv_offload: true, kv_cache: true, ..Default::default() });
+        assert_eq!(want, cached, "{bk}: cached slots must equal the in-VRAM ones");
+    }
+}
+
 /// `step_rows` over several slots matches each sequence run alone in one slot: prefill per slot, then decode steps with
 /// all slots in one forward, with a subset of the slots, and with one slot through `step`. Each row of the batched
 /// forward does the same arithmetic as a single token, so the logits match bit for bit.
