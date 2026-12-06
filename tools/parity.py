@@ -10,6 +10,12 @@ import subprocess
 import sys
 import urllib.request
 
+# Prompts are UTF-8; the Windows console is not.
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except AttributeError:
+    pass
+
 ap = argparse.ArgumentParser()
 ap.add_argument("model")
 ap.add_argument("--n", type=int, default=32)
@@ -75,6 +81,8 @@ for p in prompts:
             "top_k": 1,
             "cache_prompt": False,
             "return_tokens": True,
+            # The ids already are the prompt; do not let llama.cpp prepend BOS (the tokenize call above did not).
+            "add_special": False,
         },
     )
     ref[p] = {"ids": ids, "cont": r["tokens"]}
