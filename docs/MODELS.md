@@ -93,6 +93,8 @@ rustingstrata serve --gpu --model Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf --
 - Pass the `-00001-of-00002` file. The second shard holds the 14.3 GiB n-gram table, which stays in RAM.
 - The file does not fit in 12 GB of VRAM. The most used experts stay on the card. The rest run on the CPU.
 - `--mtp N` drafts N tokens a step with the MTP layer of the file. See [USAGE.md](USAGE.md).
+- `--kv-offload ram` (Vulkan) keeps the QSA layers' K/V in host RAM for contexts beyond VRAM; `--kv q8` is
+  recommended. The indexer pool stays in VRAM. See [USAGE.md](USAGE.md#kv-offload-qsa).
 - `serve --parallel N` works.
 - Splitting the layers over two GPUs is in the code but was not run on two cards.
 

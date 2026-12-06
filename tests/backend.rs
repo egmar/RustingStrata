@@ -34,6 +34,31 @@ fn device_timer_reads_back() {
     }
 }
 
+/// `alloc_host`: host RAM that the device reads and writes through its device address. Only backends that report
+/// `host_kv` are checked; the others allocate device memory there and are skipped.
+#[test]
+fn host_alloc_is_readable_by_the_device() {
+    for (bk, g) in common::backends() {
+        if !g.host_kv() { eprintln!("SKIP: {bk} has no host KV memory"); continue; }
+        eprintln!("backend {bk}");
+        let h = g.alloc_host(4 * 4).unwrap();
+        g.put(&[1.0f32, 2.0, 3.0, 4.0], &h, 0).unwrap();
+        let one = g.zeros::<f32>(4).unwrap();
+        g.put(&[1.0f32; 4], &one, 0).unwrap();
+        g.add(h.addr(), one.addr(), 4).unwrap(); // a kernel reads and writes the host buffer
+        g.sync().unwrap();
+        assert_eq!(g.get::<f32>(&h, 0, 4).unwrap(), [2.0, 3.0, 4.0, 5.0]);
+        assert!(g.put(&[0f32; 5], &h, 0).is_err(), "a copy past the end must fail");
+        // Host RAM, not the VRAM aperture (a ReBAR/SAM card offers device-local host-visible types too).
+        let (free0, _) = g.mem_info().unwrap();
+        let big = g.alloc_host(64 << 20).unwrap();
+        let (free1, _) = g.mem_info().unwrap();
+        assert!(free1 + (1 << 20) >= free0, "a 64 MB host allocation took {} MB of free VRAM", free0.saturating_sub(free1) >> 20);
+        assert!(g.get::<u8>(&big, 0, 1).unwrap()[0] == 0, "host allocation is zeroed");
+        assert!(g.alloc_host(usize::MAX).is_err(), "an allocation past the device limit must fail");
+    }
+}
+
 #[test]
 fn large_copies_round_trip() {
     for (bk, g) in common::backends() {

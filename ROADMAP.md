@@ -19,6 +19,8 @@ before it ships.
 
 ## Performance
 
+- KV cache offload to host RAM for QSA models (Qwen4): a small VRAM cache of the blocks the indexer selects, the
+  rest in RAM, so one consumer GPU can hold very long contexts.
 - Faster prefill on a small card with the experts in RAM. Prefill is the slowest part on low-end hardware.
 - Inkling 2: faster prefill and decode, and less VRAM.
 - Vulkan as fast as CUDA on the same card, for every supported model. Today Vulkan is clearly slower.

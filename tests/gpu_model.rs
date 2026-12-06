@@ -1,5 +1,5 @@
 mod common;
-use rusting_strata::{gguf::Gguf, gpu_model::GpuModel, model::{Model, State}, ops, tokenizer::Tokenizer};
+use rusting_strata::{gguf::Gguf, gpu_model::{GpuModel, LoadOpts}, model::{Model, State}, ops, tokenizer::Tokenizer};
 
 /// GPU forward matches the CPU reference per position, with all routed experts on the CPU and with the default placement.
 #[test]
@@ -948,6 +948,33 @@ fn qwen4exp_qsa_gpu_matches_cpu() {
         }
     }
 }
+
+/// KV offload keeps the QSA layers' K/V in host RAM and the attention reads it over PCIe. Nothing about the math
+/// changes, so the logits must be exactly the in-VRAM logits on the same backend. Sequential loads keep the VRAM
+/// of one model at a time; the `Model` (the mmapped weights) is shared.
+#[test]
+fn qwen4exp_qsa_offload_matches_vram() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::qwen4_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let mut m = Model::load(&g).unwrap();
+    m.cfg.idx_top_k = 8; // sparse from the ninth position, so a short prompt crosses the threshold
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let ids = tok.encode("The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. \
+        Once upon a time, in a small village").unwrap();
+    let run = |gpu: &dyn rusting_strata::backend::Backend, opts: LoadOpts| -> Vec<Vec<f32>> {
+        let mut gm = GpuModel::load_opts(&m, gpu.share().unwrap(), 256, 64, 512 << 20, 0, opts).unwrap();
+        ids.iter().map(|&t| gm.step(t).unwrap()).collect()
+    };
+    for (bk, gpu) in common::backends() {
+        if !gpu.host_kv() { eprintln!("SKIP: {bk} has no host KV memory"); continue; }
+        eprintln!("backend {bk}");
+        let want = run(gpu.as_ref(), LoadOpts::default());
+        let got = run(gpu.as_ref(), LoadOpts { kv_offload: true, ..Default::default() });
+        assert_eq!(want, got, "{bk}: offloaded logits must equal the in-VRAM ones");
+    }
+}
+
 
 /// `step_rows` over several slots matches each sequence run alone in one slot: prefill per slot, then decode steps with
 /// all slots in one forward, with a subset of the slots, and with one slot through `step`. Each row of the batched
