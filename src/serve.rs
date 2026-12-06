@@ -956,6 +956,10 @@ pub struct Stats {
     /// MoE expert cache hits and misses, and speculative drafts tried and accepted, since the model loaded.
     pub experts: Option<(u64, u64)>,
     pub drafts: Option<(u64, u64)>,
+    /// QSA K/V held in host RAM (`--kv-offload`) and the block-cache hits and misses since the model loaded;
+    /// `None` when offload is off or the cache has not run.
+    pub kv_host_bytes: Option<u64>,
+    pub kv_cache: Option<(u64, u64)>,
     /// Label for `drafts` (used for the unload summary of `Runner::Own` models).
     pub draft_kind: Option<&'static str>,
     /// Replies being generated, and their tokens so far.
@@ -1162,8 +1166,8 @@ impl Default for Stats {
         Stats {
             model: None, file: String::new(), loading: false, unloaded: false, backend: String::new(),
             device: String::new(), ctx: 0, ctx_train: None, slots: 0, own: false, efforts: Vec::new(),
-            vram: None, ram_cap: None, experts: None, drafts: None, draft_kind: None, busy: 0, live_tokens: 0,
-            slot_list: Vec::new(),
+            vram: None, ram_cap: None, experts: None, drafts: None, draft_kind: None, kv_host_bytes: None, kv_cache: None,
+            busy: 0, live_tokens: 0, slot_list: Vec::new(),
             state: "idle", live_prompt: 0, live_prompt_read: 0, live_prefill_tok_s: 0.0,
             prefill_base: 0, prefill_started: None,
             requests: 0, prompt_tokens: 0, cached_tokens: 0, completion_tokens: 0, recent: Default::default(),
@@ -1259,6 +1263,13 @@ impl Stats {
         if let Some((h, x)) = self.experts {
             m("expert_hits_total", "counter", "Routed experts found on the GPU since the model loaded.", h);
             m("expert_misses_total", "counter", "Routed experts computed on the CPU since the model loaded.", x);
+        }
+        if let Some(b) = self.kv_host_bytes {
+            m("kv_host_bytes", "gauge", "QSA K/V held in host RAM (--kv-offload).", b);
+        }
+        if let Some((h, x)) = self.kv_cache {
+            m("kv_cache_hits_total", "counter", "QSA block-cache hits since the model loaded.", h);
+            m("kv_cache_misses_total", "counter", "QSA block-cache misses since the model loaded.", x);
         }
         s
     }
