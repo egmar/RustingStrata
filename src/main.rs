@@ -6298,6 +6298,9 @@ fn gpu_model_stats(g: &GpuModel, s: &mut serve::Stats) {
     s.experts = g.parts().any(|p| p.cache.is_some()).then(|| g.parts().fold((0, 0), |a, p| (a.0 + p.hits as u64, a.1 + p.misses as u64)));
     s.drafts = (g.drafts.0 > 0).then_some((g.drafts.0 as u64, g.drafts.1 as u64));
     s.draft_kind = (g.drafts.0 > 0).then(|| gpu_draft_kind(g));
+    let host = g.parts().map(|p| p.kv_host_bytes()).sum::<usize>();
+    s.kv_host_bytes = (host > 0).then_some(host as u64);
+    s.kv_cache = g.kv_cache_stats().ok().filter(|&(h, m)| h + m > 0).map(|(h, m)| (h as u64, m as u64));
 }
 
 /// Every slot's llama-server record for `GET /slots`, read on the connection thread (`slot_list`). Taken on the model
