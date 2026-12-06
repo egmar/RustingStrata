@@ -540,6 +540,9 @@ impl Runner<'_> {
             }
             term::quality(Some((st.hits, st.misses)), None);
             if st.cached { say!("expert hit rate {:.1}% ({} misses), cache swaps {}", 100.0 * st.hits as f64 / (st.hits + st.misses).max(1) as f64, st.misses, st.swaps); }
+            if let Ok((h, m)) = g.kv_cache_stats() {
+                if h + m > 0 { say!("kv block cache hit rate {:.1}% ({} misses)", 100.0 * h as f64 / (h + m) as f64, m); }
+            }
             // With STRATA_VERBOSE a fully resident run prints a measured 0, not an absent line. `tokens` counts the
             // token forwards the worker could have been asked about.
             let tokens = sum(&|p| p.tokens);

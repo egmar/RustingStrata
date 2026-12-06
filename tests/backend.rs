@@ -131,7 +131,7 @@ fn qsa_cache_gather_translates_and_copies() {
         let task_n = g.zeros::<u32>(1).unwrap();
         let clock = g.zeros::<u32>(1).unwrap();
         let epoch = g.zeros::<u32>(1).unwrap();
-        let faults = g.zeros::<u32>(1).unwrap();
+        let faults = g.zeros::<u32>(3).unwrap(); // [fault, hits, misses]
         let sel = g.zeros::<i32>(16).unwrap();
         g.put(&[-1i32], &sel, 0).unwrap(); // dense row
         let step = g.zeros::<i32>(2).unwrap();
@@ -146,10 +146,17 @@ fn qsa_cache_gather_translates_and_copies() {
         g.put(&bytes, &meta, 0).unwrap();
         assert!(g.qsa_cache(meta.addr()).unwrap());
         g.sync().unwrap();
-        assert_eq!(g.get::<i32>(&sel, 0, 7).unwrap(), [6, 0, 1, 2, 3, 4, 5]);
+        let sel_v = g.get::<i32>(&sel, 0, 7).unwrap();
+        assert_eq!(sel_v[0], 6, "{bk}: dense row expands to 6 cells");
         let ck_b = g.get::<u8>(&ck, 0, slots * 4 * k_row).unwrap();
-        assert_eq!(&ck_b[..64], &host_k[..64], "{bk}: block 0 in slot 0");
-        assert_eq!(&ck_b[64..128], &host_k[64..128], "{bk}: block 1 in slot 1");
+        let cv_b = g.get::<u8>(&cv, 0, slots * 4 * v_row).unwrap();
+        for i in 0..6usize {
+            let cell = sel_v[1 + i] as usize;
+            assert!(cell < slots * 4, "{bk}: cell {i} -> {cell} is a cache position");
+            let (sk, sv) = ((i / 4) * 4 * k_row + (i % 4) * k_row, (i / 4) * 4 * v_row + (i % 4) * v_row);
+            assert_eq!(&ck_b[cell * k_row..(cell + 1) * k_row], &host_k[sk..sk + k_row], "{bk}: K of cell {i}");
+            assert_eq!(&cv_b[cell * v_row..(cell + 1) * v_row], &host_v[sv..sv + v_row], "{bk}: V of cell {i}");
+        }
         assert_eq!(g.get::<u32>(&faults, 0, 1).unwrap()[0], 0, "{bk}: no fault");
 
         // The same commands recorded once in an engine graph and replayed: replay must not fault.
@@ -163,7 +170,9 @@ fn qsa_cache_gather_translates_and_copies() {
                 Ok(())
             }).unwrap();
             g.sync().unwrap();
-            assert_eq!(g.get::<i32>(&sel, 0, 7).unwrap(), [6, 0, 1, 2, 3, 4, 5], "{bk}: graph run {run}");
+            let sel_v = g.get::<i32>(&sel, 0, 7).unwrap();
+            assert_eq!(sel_v[0], 6, "{bk}: graph run {run}");
+            for i in 0..6usize { assert!((sel_v[1 + i] as usize) < slots * 4, "{bk}: graph run {run} cell {i}"); }
             assert_eq!(g.get::<u32>(&faults, 0, 1).unwrap()[0], 0, "{bk}: graph run {run} fault");
         }
     }
@@ -174,6 +183,7 @@ fn qsa_cache_gather_translates_and_copies() {
 fn kv_gather_spirv_is_readable() {
     let bytes = rusting_strata::vulkan::spv_smem::shared_bytes("kv_gather", &[], 0).unwrap();
     assert!(bytes >= 4096, "kv_gather: {bytes} bytes of Workgroup memory");
+    rusting_strata::vulkan::spv_smem::shared_bytes("kv_gather_copy", &[], 0).unwrap();
 }
 
 /// The Workgroup shared-memory accounting of the committed SPIR-V: no model, no GPU, no pipeline.

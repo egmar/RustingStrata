@@ -61,7 +61,7 @@ impl Cache {
             let task_n = gpu.zeros::<u32>(1)?;
             let clock = gpu.zeros::<u32>(1)?;
             let epoch = gpu.zeros::<u32>(1)?;
-            let faults = gpu.zeros::<u32>(1)?;
+            let faults = gpu.zeros::<u32>(3)?; // [fault, hits, misses]
             let meta = gpu.zeros::<u8>(136)?;
             // The shader's `Meta`: fourteen u64 addresses, then six u32 geometry fields (std430, 8-byte aligned).
             let addrs = [
@@ -118,6 +118,17 @@ impl Cache {
         let mut n = 0u32;
         for l in self.layers.iter().flatten() { n |= gpu.get::<u32>(&l.faults, 0, 1)?[0]; }
         Ok(n as usize)
+    }
+
+    /// `(hits, misses)` over the selected blocks since load, for the profiling line.
+    pub(super) fn stats(&self, gpu: &dyn Backend) -> anyhow::Result<(usize, usize)> {
+        let (mut h, mut m) = (0usize, 0usize);
+        for l in self.layers.iter().flatten() {
+            let v = gpu.get::<u32>(&l.faults, 1, 2)?;
+            h += v[0] as usize;
+            m += v[1] as usize;
+        }
+        Ok((h, m))
     }
 
     pub(super) fn slots(&self) -> usize { self.slots }

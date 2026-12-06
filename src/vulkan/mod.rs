@@ -59,6 +59,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("ink_attn_prefill", include_bytes!("spv/ink_attn_prefill.spv")),
     ("attn_sel", include_bytes!("spv/attn_sel.spv")),
     ("kv_gather", include_bytes!("spv/kv_gather.spv")),
+    ("kv_gather_copy", include_bytes!("spv/kv_gather_copy.spv")),
     ("vit_attn", include_bytes!("spv/vit_attn.spv")),
     ("vit_attn_cm", include_bytes!("spv/vit_attn_cm.spv")),
     ("vit_norm", include_bytes!("spv/vit_norm.spv")),
@@ -1815,14 +1816,22 @@ impl Backend for Vk {
         self.run("qsa_select", &[], [rows, 1, 1], &[&score, &sel, &mask, &step, &(r0 as i32), &(nbs as u32), &(top as u32), &(sst as u32), &(mw as u32)])
     }
     fn qsa_cache(&self, meta: u64) -> anyhow::Result<bool> {
-        // The gather reads `kv_store`'s rows and `qsa_select`'s cell list; inside a graph those dispatches may be in
-        // a batch whose barrier has not been recorded yet. Order them explicitly, then order the attention after.
+        // The plan kernel reads `kv_store`'s rows and `qsa_select`'s cell list; inside a graph those dispatches may
+        // be in a batch whose barrier has not been recorded yet. Order them explicitly, then the copy and the
+        // attention that follows.
         {
             let mut st = self.0.st();
             let cb = self.0.cb(&mut st)?;
             self.0.barrier(cb, false);
         }
         self.run("kv_gather", &[], [1, 1, 1], &[&meta])?;
+        {
+            let mut st = self.0.st();
+            let cb = self.0.cb(&mut st)?;
+            self.0.barrier(cb, false);
+        }
+        // 32 workgroups copy the missed blocks in parallel (a block at a time, all threads of a workgroup).
+        self.run("kv_gather_copy", &[], [32, 1, 1], &[&meta])?;
         let mut st = self.0.st();
         let cb = self.0.cb(&mut st)?;
         self.0.barrier(cb, false);

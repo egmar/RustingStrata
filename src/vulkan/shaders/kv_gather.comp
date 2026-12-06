@@ -1,22 +1,14 @@
 #version 460
-layout(local_size_x = 256) in;
+layout(local_size_x = 1024) in;
 #include "common.glsl"
-// QSA KV block cache (`--kv-offload cache`): copy the selected 4-cell blocks from host RAM into a VRAM cache and
-// translate `sel`'s absolute cell positions to cache positions. One workgroup, one row (the decode path calls it
-// only for nt == 1). `meta` describes the layer: host and cache K/V, the page table, owner/seen/task/clock tables,
-// `sel` and the `step` buffer (see src/gpu_model/kv_offload.rs).
-#define MAXB 1024
-layout(buffer_reference, std430, buffer_reference_align = 8) buffer Meta {
-    uint64_t host_k; uint64_t host_v; uint64_t cache_k; uint64_t cache_v;
-    uint64_t pt; uint64_t owner; uint64_t seen; uint64_t tasks; uint64_t task_n;
-    uint64_t clock; uint64_t epoch; uint64_t faults; uint64_t sel; uint64_t step;
-    uint nbs; uint slots; uint top; uint sst; uint k_row; uint v_row;
-};
-layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
+#include "kv_gather_common.glsl"
+// QSA KV block-cache plan (`--kv-offload cache`): build the selected 4-cell block list, assign cache slots to the
+// missing blocks (the page table `pt`), and rewrite `sel` from absolute positions to cache positions. The copy
+// kernel then moves the missed blocks from host RAM. One workgroup, one row (the decode path calls it for nt == 1).
 layout(push_constant) uniform P { Meta meta; } p;
 
-shared uint nblk, ntask, cur, cnt, dense, epoch;
-shared uint blocks[MAXB];
+shared uint nblk, ntask, nmiss, cur, cnt, dense, epoch;
+shared uint blocks[MAXB], misses[MAXB];
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
@@ -29,30 +21,43 @@ void main() {
         cnt = dense != 0u ? cur + 1u : uint(c0);
         cnt = min(cnt, 65536u);
         if (m.sst > 0u) cnt = min(cnt, m.sst - 1u);
-        uint slots = min(m.slots, 4096u);
         epoch = U32(m.epoch).v[0] + 1u;
         U32(m.epoch).v[0] = epoch;
-        // The token written this forward may have changed a block that is already resident: refetch it before any
-        // selected block is pinned. (A tail block holds up to 4 cells and grows one cell a step.)
+        // The cell list is four cells per selected top block, then the incomplete tail block: no dedup is needed.
+        uint nt = dense != 0u ? 0u : min(m.top, cnt / 4u);
+        nblk = dense != 0u ? (cnt + 3u) / 4u : nt + (cnt > 4u * nt ? 1u : 0u);
+        nblk = min(nblk, MAXB);
+        // The token written this forward may have changed a block that is already resident: refetch it.
         uint b0 = cur >> 2;
         uint s0 = U32(m.pt).v[b0];
         if (s0 != 0u) { U32(m.owner).v[s0 - 1u] = 0u; U32(m.pt).v[b0] = 0u; }
-        // Distinct selected blocks: dense rows expand to 0..=cur, sparse rows use the listed cells.
-        nblk = 0u;
-        for (uint i = 0u; i < cnt; i++) {
-            uint b = (dense != 0u ? i : uint(I32(m.sel).v[1u + i])) >> 2;
-            if (b >= m.nbs) continue;
-            if (U32(m.seen).v[b] != epoch) {
-                U32(m.seen).v[b] = epoch;
-                if (nblk < MAXB) blocks[nblk++] = b;
-            }
-        }
-        // Give every missing block a slot, evicting only blocks that are not selected this forward. There are more
-        // slots than selected blocks, so a victim exists.
+        nmiss = 0u;
         ntask = 0u;
-        for (uint j = 0u; j < nblk; j++) {
-            uint b = blocks[j];
-            if (U32(m.pt).v[b] != 0u) continue;
+    }
+    barrier();
+    // Build the selected block list in parallel (the top cells are four per block, in block order).
+    if (dense != 0u) {
+        for (uint j = tid; j < nblk; j += 1024u) blocks[j] = j;
+    } else {
+        uint nt = min(m.top, cnt / 4u);
+        for (uint j = tid; j < nt; j += 1024u) blocks[j] = uint(I32(m.sel).v[1u + 4u * j]) >> 2;
+        if (tid == 0u && nblk > nt) blocks[nt] = uint(I32(m.sel).v[1u + 4u * nt]) >> 2;
+    }
+    barrier();
+    // Pin every selected block for eviction, and collect the missing ones in parallel.
+    for (uint j = tid; j < nblk; j += 1024u) {
+        uint b = blocks[j];
+        U32(m.seen).v[b] = epoch;
+        if (U32(m.pt).v[b] == 0u) { uint o = atomicAdd(nmiss, 1u); if (o < MAXB) misses[o] = b; }
+    }
+    barrier();
+    // Only the misses need a slot; usually a handful. One thread keeps the allocation deterministic.
+    if (tid == 0u) {
+        U32(m.faults).v[1] += nblk - nmiss; // hits
+        U32(m.faults).v[2] += nmiss;        // misses
+        uint slots = min(m.slots, 4096u);
+        for (uint j = 0u; j < nmiss; j++) {
+            uint b = misses[j];
             uint got = slots;
             for (uint t = 0u; t < slots; t++) {
                 uint cand = U32(m.clock).v[0];
@@ -72,27 +77,13 @@ void main() {
         U32(m.task_n).v[0] = ntask;
     }
     barrier();
-    Meta mm = p.meta;
-    uint nt = ntask;
-    // A block is 4 positions of `k_row` bytes; the copy works in 4-byte words.
-    uint kw = mm.k_row, vw = mm.v_row;
-    for (uint i = tid; i < nt; i += 256u) {
-        uint64_t t = U64(mm.tasks).v[i];
-        uint b = uint(t), s = uint(t >> 32);
-        uint64_t ks = mm.host_k + uint64_t(b) * 4u * mm.k_row;
-        uint64_t kd = mm.cache_k + uint64_t(s) * 4u * mm.k_row;
-        uint64_t vs = mm.host_v + uint64_t(b) * 4u * mm.v_row;
-        uint64_t vd = mm.cache_v + uint64_t(s) * 4u * mm.v_row;
-        for (uint w = 0u; w < kw; w++) U32(kd).v[w] = U32(ks).v[w];
-        for (uint w = 0u; w < vw; w++) U32(vd).v[w] = U32(vs).v[w];
-    }
-    barrier();
-    // Every selected block is resident now: rewrite the cell list to cache positions (slot * 4 + cell % 4).
-    for (uint i = tid; i < cnt; i += 256u) {
-        uint cell = dense != 0u ? i : uint(I32(mm.sel).v[1u + i]);
-        uint s = U32(mm.pt).v[cell >> 2];
+    // Every selected block has a slot now: rewrite the cell list to cache positions (slot * 4 + cell % 4). The
+    // copy kernel fills those slots before attention runs.
+    for (uint i = tid; i < cnt; i += 1024u) {
+        uint cell = dense != 0u ? i : uint(I32(m.sel).v[1u + i]);
+        uint s = U32(m.pt).v[cell >> 2];
         uint nc = s == 0u ? 0u : (s - 1u) * 4u + (cell & 3u);
-        I32(mm.sel).v[1u + i] = int(nc);
+        I32(m.sel).v[1u + i] = int(nc);
     }
-    if (tid == 0u && dense != 0u) I32(mm.sel).v[0] = int(cnt);
+    if (tid == 0u && dense != 0u) I32(m.sel).v[0] = int(cnt);
 }

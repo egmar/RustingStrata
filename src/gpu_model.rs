@@ -1971,6 +1971,11 @@ impl<'a> GpuModel<'a> {
         match &self.offload_cache { Some(c) => c.faults(&*self.gpu), None => Ok(0) }
     }
 
+    /// `(hits, misses)` of the block cache since load (0, 0 without `--kv-offload cache`).
+    pub fn kv_cache_stats(&self) -> anyhow::Result<(usize, usize)> {
+        match &self.offload_cache { Some(c) => c.stats(&*self.gpu), None => Ok((0, 0)) }
+    }
+
     /// One decode step for each of up to `STEP_ROWS` distinct slots in one forward (each weight read once): `rows` holds
     /// (slot, token, whether to return its logits). Returns per row the greedy next token (argmax, first on ties) and
     /// the logits if asked (else empty: greedy rows copy back only the token). Each forward is graphed by its slots
