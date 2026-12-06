@@ -889,6 +889,10 @@ pub struct Stats {
     /// MoE expert cache hits and misses, and speculative drafts tried and accepted, since the model loaded.
     pub experts: Option<(u64, u64)>,
     pub drafts: Option<(u64, u64)>,
+    /// QSA K/V held in host RAM (`--kv-offload`) and the block-cache hits and misses since the model loaded;
+    /// `None` when offload is off or the cache has not run.
+    pub kv_host_bytes: Option<u64>,
+    pub kv_cache: Option<(u64, u64)>,
     /// Label for `drafts` (used for the unload summary of `Runner::Own` models).
     #[serde(skip)]
     pub draft_kind: Option<&'static str>,
@@ -1118,6 +1122,13 @@ impl Stats {
         if let Some((h, x)) = self.experts {
             m("expert_hits_total", "counter", "Routed experts found on the GPU since the model loaded.", h);
             m("expert_misses_total", "counter", "Routed experts computed on the CPU since the model loaded.", x);
+        }
+        if let Some(b) = self.kv_host_bytes {
+            m("kv_host_bytes", "gauge", "QSA K/V held in host RAM (--kv-offload).", b);
+        }
+        if let Some((h, x)) = self.kv_cache {
+            m("kv_cache_hits_total", "counter", "QSA block-cache hits since the model loaded.", h);
+            m("kv_cache_misses_total", "counter", "QSA block-cache misses since the model loaded.", x);
         }
         s
     }

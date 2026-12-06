@@ -535,6 +535,8 @@ pub struct GpuModel<'a> {
     kv_offload: bool,
     /// `--kv-offload cache`: a VRAM cache of the blocks the indexer selects, with the page tables.
     offload_cache: Option<kv_offload::Cache>,
+    /// QSA K/V bytes in host RAM for this part, all slots (`--kv-offload`); 0 without offload.
+    kv_host_bytes: usize,
     pub gpu: Box<dyn Backend>,
     layers: Vec<Layer>,
     output_norm: Option<GpuTensor>,
@@ -984,12 +986,14 @@ impl<'a> GpuModel<'a> {
             fit
         } else { ns };
         // KV offload: the QSA layers' K/V in host RAM, read over PCIe by the sparse attention.
+        let mut kv_host_bytes = 0usize;
         if offload {
             ensure!(gpu.host_kv(), "--kv-offload ram: the {} backend has no host KV memory (Vulkan for now)", gpu.name());
             ensure!(qsa_on, "--kv-offload ram: needs a QSA model (qwen4exp with indexer tensors)");
             ensure!(!(0..c.n_layer).any(crate::host_attn::on_host), "--kv-offload ram and STRATA_KV_HOST: use one or the other");
             let layers = range.clone().filter(|&il| qsa_layer(il)).count();
             let bytes = kv_offload_bytes(m, gpu.as_ref(), ctx) * ns;
+            kv_host_bytes = bytes;
             if opts.kv_host_ram > 0 {
                 ensure!(bytes <= opts.kv_host_ram, "--kv-offload ram needs {} MB of host RAM at --ctx {ctx} x {ns} slot(s), over --kv-host-ram {} MB; lower --ctx, --parallel or --kv q8/q4, or raise --kv-host-ram", bytes >> 20, opts.kv_host_ram >> 20);
             }
@@ -1544,7 +1548,7 @@ impl<'a> GpuModel<'a> {
         Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
-                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_offload: offload, offload_cache, kv_stage, hand: Vec::new() })
+                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_offload: offload, offload_cache, kv_host_bytes, kv_stage, hand: Vec::new() })
     }
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
@@ -1990,6 +1994,9 @@ impl<'a> GpuModel<'a> {
     pub fn kv_cache_stats(&self) -> anyhow::Result<(usize, usize)> {
         match &self.offload_cache { Some(c) => c.stats(&*self.gpu), None => Ok((0, 0)) }
     }
+
+    /// QSA K/V bytes in host RAM for this part, all slots (`--kv-offload`); 0 without offload.
+    pub fn kv_host_bytes(&self) -> usize { self.kv_host_bytes }
 
     /// One decode step for each of up to `STEP_ROWS` distinct slots in one forward (each weight read once): `rows` holds
     /// (slot, token, whether to return its logits). Returns per row the greedy next token (argmax, first on ties) and

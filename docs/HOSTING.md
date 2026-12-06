@@ -329,7 +329,9 @@ load balancer can send the next request to the server with the lowest `waiting /
 `strata_up`, `strata_uptime_seconds`, `strata_slots`, `strata_busy`, `strata_waiting`, `strata_requests_total`,
 `strata_prompt_tokens_total`, `strata_cached_prompt_tokens_total`, `strata_completion_tokens_total`,
 `strata_vram_used_bytes`, `strata_vram_total_bytes`, `strata_ram_cap_bytes` and, for MoE models,
-`strata_expert_hits_total` and `strata_expert_misses_total` (these two restart at each model load).
+`strata_expert_hits_total` and `strata_expert_misses_total`, and with `--kv-offload` (Qwen4 on Vulkan)
+`strata_kv_host_bytes`, `strata_kv_cache_hits_total` and `strata_kv_cache_misses_total`. The per-model counters
+restart at each model load.
 
 ```yaml
 scrape_configs:

@@ -362,14 +362,20 @@ fn stats_keep_totals_across_loads() {
         s.record(Last { at: i, prompt_tokens: 10, cached_tokens: 4, completion_tokens: 2, finish: "stop".into(), ..Default::default() });
     }
     s.vram = Some((1, 2));
+    s.kv_host_bytes = Some(9);
+    s.kv_cache = Some((1, 1));
     s.unload(Some("b".into()));
     assert_eq!((s.requests, s.prompt_tokens, s.cached_tokens, s.completion_tokens), (45, 450, 180, 90));
     assert_eq!((s.recent.len(), s.recent[0].at), (40, 5));
     assert!(s.loading && s.vram.is_none() && s.model.as_deref() == Some("b"));
+    assert!(s.kv_host_bytes.is_none() && s.kv_cache.is_none(), "per-model counters reset on a load");
     s.unload(None);
     assert!(!s.loading && s.model.is_none() && s.requests == 45);
+    s.kv_host_bytes = Some(1234);
+    s.kv_cache = Some((7, 3));
     let p = s.prometheus(3, 9);
-    for l in ["strata_up 0\n", "strata_waiting 3\n", "strata_uptime_seconds 9\n", "strata_prompt_tokens_total 450\n", "# TYPE strata_requests_total counter\n"] {
+    for l in ["strata_up 0\n", "strata_waiting 3\n", "strata_uptime_seconds 9\n", "strata_prompt_tokens_total 450\n", "# TYPE strata_requests_total counter\n",
+              "strata_kv_host_bytes 1234\n", "strata_kv_cache_hits_total 7\n", "strata_kv_cache_misses_total 3\n"] {
         assert!(p.contains(l), "{l:?} missing from\n{p}");
     }
     assert!(!p.contains("vram") && !p.contains("expert"));
