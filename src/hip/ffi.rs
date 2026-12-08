@@ -4,7 +4,7 @@
 use anyhow::{Context, bail};
 use libloading::Library;
 use std::ffi::{CStr, c_char, c_int, c_longlong, c_void};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 pub type Stream = *mut c_void;
@@ -61,44 +61,24 @@ fn find_gfx(bytes: &[u8]) -> Option<String> {
     None
 }
 
-/// Library names to try, in order. `STRATA_HIP` (a path or a name) replaces the whole list.
-fn candidates(vars: Option<PathBuf>, default_suffix: &[&str]) -> Vec<PathBuf> {
-    if let Some(p) = vars { return vec![p]; }
-    let mut v: Vec<PathBuf> = Vec::new();
-    // Linux: the loader path first. Windows: the HIP SDK folder first, so a DLL of the same name in the current
-    // folder or on PATH is not picked over it.
-    if !cfg!(windows) { for s in default_suffix { v.push(PathBuf::from(s)); } }
-    // A ROCm install that is not on the loader path (`/opt/rocm` may be a symlink chain). On Windows the HIP SDK sets
-    // HIP_PATH and keeps the DLLs in its bin folder, which is usually not on PATH.
-    let roots: Vec<PathBuf> = if cfg!(windows) {
-        std::env::var_os("HIP_PATH").map(|p| PathBuf::from(p).join("bin")).into_iter().collect()
-    } else {
-        ["/opt/rocm/lib", "/opt/rocm/core-10.1/lib", "/usr/lib/x86_64-linux-gnu", "/usr/local/lib"].map(PathBuf::from).into()
-    };
-    for root in roots {
-        for s in default_suffix { v.push(root.join(s)); }
+/// The default runtime and hiprtc names. `STRATA_HIP` / `STRATA_HIPRTC` (a path or a name) replace the search.
+#[cfg(windows)]
+const HIP_LIBS: &[&str] = &["amdhip64_7.dll", "amdhip64.dll", "libamdhip64.dll"];
+#[cfg(not(windows))]
+const HIP_LIBS: &[&str] = &["libamdhip64.so", "libamdhip64.so.7", "libamdhip64.so.6"];
+#[cfg(windows)]
+const RTC_LIBS: &[&str] = &["hiprtc0717.dll", "hiprtc.dll", "libhiprtc.dll"];
+#[cfg(not(windows))]
+const RTC_LIBS: &[&str] = &["libhiprtc.so", "libhiprtc.so.7", "libhiprtc.so.6"];
+
+/// Install prefixes the environment names: a ROCm SDK or a TheRock tree (`bin`/`lib` beside `include`).
+fn env_roots() -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    for k in ["ROCM_PATH", "HIP_PATH", "ROCM_HOME", "HIP_ROOT"] {
+        if let Some(p) = std::env::var_os(k) { v.push(PathBuf::from(p)); }
     }
-    if cfg!(windows) { for s in default_suffix { v.push(PathBuf::from(s)); } }
     v
 }
-
-/// Loads a library. On Windows a full path also resolves the DLLs it needs (comgr, the builtins) from its own folder.
-unsafe fn load(path: &Path) -> Result<Library, libloading::Error> {
-    #[cfg(windows)]
-    if path.is_absolute() {
-        use libloading::os::windows as w;
-        return unsafe { w::Library::load_with_flags(path, w::LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | w::LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) }.map(Into::into);
-    }
-    unsafe { Library::new(path) }
-}
-
-/// The runtime's file names: the Windows HIP SDK names its DLLs by version (amdhip64_7.dll, hiprtc0702.dll).
-const HIP_NAMES: &[&str] = if cfg!(windows) { &["amdhip64_7.dll", "amdhip64_6.dll"] }
-    else { &["libamdhip64.so", "libamdhip64.so.7", "libamdhip64.so.6"] };
-const HIPRTC_NAMES: &[&str] = if cfg!(windows) {
-    &["hiprtc0702.dll", "hiprtc0701.dll", "hiprtc0700.dll", "hiprtc0605.dll", "hiprtc0604.dll", "hiprtc0603.dll", "hiprtc0602.dll", "hiprtc0601.dll"]
-} else { &["libhiprtc.so", "libhiprtc.so.7", "libhiprtc.so.6"] };
-
 
 pub const BLAS_OP_N: c_int = 111;
 pub const BLAS_OP_T: c_int = 112;
@@ -134,10 +114,10 @@ impl Drop for Blas {
 impl Blas {
     pub fn open() -> anyhow::Result<Blas> {
         let want = candidates(std::env::var_os("STRATA_HIPBLAS_LIB").map(Into::into),
-                              &["hipblas.dll", "libhipblas.so", "libhipblas.so.7", "libhipblas.so.6"]);
+                              &["hipblas.dll", "libhipblas.so", "libhipblas.so.7", "libhipblas.so.6"], "hipblas");
         let mut tried = Vec::new();
         for path in &want {
-            let lib = match unsafe { load(path) } {
+            let lib = match unsafe { Library::new(path) } {
                 Ok(l) => l,
                 Err(e) => { tried.push(format!("{}: not loadable ({e})", path.display())); continue }
             };
@@ -217,6 +197,50 @@ impl Blas {
     }
 }
 
+/// Library path candidates, most specific first: the bare names, each environment root's `bin`/`lib`, the usual
+/// install directories, then a scan for a versioned name the fixed list cannot know (TheRock names its DLLs
+/// `hiprtc0717.dll`). `scan` is the file-name prefix to look for in those directories.
+fn candidates(vars: Option<PathBuf>, names: &[&str], scan: &str) -> Vec<PathBuf> {
+    if let Some(p) = vars { return vec![p]; }
+    let mut v: Vec<PathBuf> = names.iter().map(PathBuf::from).collect();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for root in env_roots() { dirs.push(root.join("bin")); dirs.push(root.join("lib")); }
+    #[cfg(windows)]
+    const DIRS: &[&str] = &[];
+    #[cfg(not(windows))]
+    const DIRS: &[&str] = &["/opt/rocm/lib", "/opt/rocm/core-10.1/lib", "/usr/lib/x86_64-linux-gnu", "/usr/local/lib"];
+    for d in DIRS { dirs.push(PathBuf::from(d)); }
+    for dir in dirs {
+        for n in names { v.push(dir.join(n)); }
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with(scan) && (name.ends_with(".dll") || name.ends_with(".so") || name.ends_with(".dylib")) {
+                v.push(e.path());
+            }
+        }
+    }
+    v
+}
+
+/// `Library::new`, except on Windows with an absolute path: the loaded module's own directory joins the dependency
+/// search, so a TheRock tree's `amd_comgr.dll` and the rest resolve beside `amdhip64_*.dll` even when `bin` is not on
+/// `PATH` (a plain `LoadLibraryExW` searches the executable's directory and `PATH` instead).
+fn load(path: &std::path::Path) -> Option<Library> {
+    #[cfg(windows)]
+    {
+        use libloading::os::windows::Library as Win;
+        // LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS.
+        const SEARCH: u32 = 0x0000_0100 | 0x0000_1000;
+        let flags = if path.is_absolute() { SEARCH } else { 0 };
+        unsafe { Win::load_with_flags(path, flags).ok().map(Library::from) }
+    }
+    #[cfg(not(windows))]
+    {
+        unsafe { Library::new(path) }.ok()
+    }
+}
+
 pub struct Hip {
     pub init: unsafe extern "C" fn(c_int) -> c_int,
     pub device_count: unsafe extern "C" fn(*mut c_int) -> c_int,
@@ -261,10 +285,10 @@ pub struct Hip {
 impl Hip {
     /// The runtime, or an error naming what was missing. "HIP init" lets `backend::open` fall back to Vulkan.
     pub fn open() -> anyhow::Result<Hip> {
-        let want = candidates(std::env::var_os("STRATA_HIP").map(Into::into), HIP_NAMES);
+        let want = candidates(std::env::var_os("STRATA_HIP").map(Into::into), HIP_LIBS, "amdhip64");
         let mut tried = Vec::new();
         for path in &want {
-            if let Ok(lib) = unsafe { load(path) } {
+            if let Some(lib) = load(path) {
                 if let Some(h) = unsafe { Self::bind(lib) } { return Ok(h); }
                 tried.push(format!("{}: missing symbols", path.display()));
             } else {
@@ -398,12 +422,12 @@ impl Rtc {
     pub fn get() -> Result<&'static Rtc, &'static str> { RTC.get_or_init(Self::open).as_ref().map_err(|e| e.as_str()) }
 
     fn open() -> Result<Rtc, String> {
-        let want = candidates(std::env::var_os("STRATA_HIPRTC").map(Into::into), HIPRTC_NAMES);
+        let want = candidates(std::env::var_os("STRATA_HIPRTC").map(Into::into), RTC_LIBS, "hiprtc");
         let mut tried = Vec::new();
         for path in &want {
-            let lib = match unsafe { load(path) } {
-                Ok(l) => l,
-                Err(e) => { tried.push(format!("{}: not loadable ({e})", path.display())); continue }
+            let lib = match load(path) {
+                Some(l) => l,
+                None => { tried.push(format!("{}: not loadable", path.display())); continue }
             };
             unsafe {
                 macro_rules! g { ($n:literal) => { match Self::sym(&lib, $n) { Some(f) => f, None => { tried.push(format!("{}: no {}", path.display(), $n)); continue } } } }
@@ -446,9 +470,7 @@ impl Rtc {
     /// have to be named. Found next to the loaded `libhiprtc` and through the environment.
     fn include_dirs(&self) -> Vec<PathBuf> {
         let mut v = Vec::new();
-        for k in ["ROCM_PATH", "HIP_PATH"] {
-            if let Some(p) = std::env::var_os(k) { v.push(PathBuf::from(p).join("include")); }
-        }
+        for root in env_roots() { v.push(root.join("include")); }
         if let Some(dir) = self.lib_path.parent() {
             // libhiprtc.so -> <root>/lib, headers in <root>/include (also <root>/include/hip).
             v.push(dir.join("../include"));

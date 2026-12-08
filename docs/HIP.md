@@ -55,11 +55,13 @@ HIP runs everything the Vulkan backend runs.
 
 - `--kv-offload ram|cache` (Qwen4/QSA): the QSA layers' K/V lives in pinned host RAM the kernels read over PCIe;
   `cache` also keeps the indexer's selected 4-cell blocks in a small VRAM cache. One GPU and `--parallel N` work as
-  on Vulkan. The host copy is `hipHostMalloc` mapped memory, so it is limited by RAM, not VRAM. At 16K on the RX
-  7900 XTX (Qwen4 IQ4_XS, q8, 16K prefill + 256-token decode), HIP prefills about 10% faster than Vulkan but decodes
-  Qwen4 about 36% slower (85.7 vs 133.9 tok/s in VRAM); offload costs 1-8% of decode and leaves prefill unchanged.
-  Decode varies by up to ~10% between processes on this driver, so read that row as representative. See
-  [USAGE.md](USAGE.md#kv-offload-qsa) for the table.
+  on Vulkan. The host copy is `hipHostMallocNonCoherent` memory, so it is limited by RAM, not VRAM: the GPU may
+  cache those pages, and the CPU never reads them (`STRATA_KV_HOST` switches back to the coherent allocation for
+  its CPU attention). Allocating it coherently (the old code) cost 37% of decode at 16K, where the decode attention
+  read 433-461 us a launch instead of 151-194, and a 262K chat ran 56.9 tok/s instead of 82.6. HIP prefills about 10%
+  faster than Vulkan and decodes Qwen4 about 25% slower with everything in VRAM (185 vs 245 tok/s on the RX 7900
+  XTX, IQ4_XS, q8); offload then costs it about as much as it costs Vulkan. Decode varies by up to ~10% between
+  processes on this driver, so compare runs interleaved. See [USAGE.md](USAGE.md#kv-offload-qsa) for the table.
 - Models tried: Qwen3.6-35B-A3B, Ornith-1.5-35B-A3B, Qwen3.5-9B (dense), Qwen3.8-27B (dense), GigaChat 4 37B-A4B,
   Inkling 2 Mini and Qwen4-35B-A3B (QSA).
 - `serve`, checked on Qwen3.5-9B: `GET /v1/models`, chat completions with and without `stream: true`, and the prompt
