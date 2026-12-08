@@ -960,6 +960,9 @@ fn qwen4exp_qsa_gpu_matches_cpu() {
 #[test]
 fn qwen4exp_qsa_offload_matches_vram() {
     let _gpu = common::gpu_lock();
+    // One expert placement for every run (see `qwen4exp_qsa_offload_slots_match_vram`): the offload run's freed
+    // K/V grows its expert budget, and moving experts between GPU and CPU alone changes the logits.
+    let _mb = common::EnvVar::set(&_gpu, "STRATA_EXPERT_MB", "1024");
     let Some(p) = common::qwen4_path() else { return };
     let g = Gguf::open(&p).unwrap();
     let mut m = Model::load(&g).unwrap();
@@ -994,6 +997,8 @@ fn qwen4exp_qsa_offload_matches_vram() {
 #[test]
 fn qwen4exp_qsa_offload_park_matches_fresh() {
     let _gpu = common::gpu_lock();
+    // One expert placement for every run (see `qwen4exp_qsa_offload_slots_match_vram`).
+    let _mb = common::EnvVar::set(&_gpu, "STRATA_EXPERT_MB", "1024");
     let Some(p) = common::qwen4_path() else { return };
     let g = Gguf::open(&p).unwrap();
     let mut m = Model::load(&g).unwrap();
@@ -1035,6 +1040,8 @@ fn qwen4exp_qsa_offload_park_matches_fresh() {
 #[test]
 fn qwen4exp_qsa_offload_verify_matches_vram() {
     let _gpu = common::gpu_lock();
+    // One expert placement for every run (see `qwen4exp_qsa_offload_slots_match_vram`).
+    let _mb = common::EnvVar::set(&_gpu, "STRATA_EXPERT_MB", "1024");
     let Some(p) = common::qwen4_path() else { return };
     let g = Gguf::open(&p).unwrap();
     let mut m = Model::load(&g).unwrap();
@@ -1065,6 +1072,11 @@ fn qwen4exp_qsa_offload_verify_matches_vram() {
 #[test]
 fn qwen4exp_qsa_offload_slots_match_vram() {
     let _gpu = common::gpu_lock();
+    // One expert placement for every run: the offload run frees the K/V's VRAM, so its expert budget grows and
+    // experts move between GPU and CPU. Their arithmetic resolves QSA's near-tied block picks differently (measured:
+    // two placements differ by 1.4 of the logit range), and the exact comparison below is about where the K/V lives,
+    // not which experts computed it. Fixed, so the placement cannot drift with the VRAM the offload frees.
+    let _mb = common::EnvVar::set(&_gpu, "STRATA_EXPERT_MB", "1024");
     let Some(p) = common::qwen4_path() else { return };
     let g = Gguf::open(&p).unwrap();
     let mut m = Model::load(&g).unwrap();
