@@ -1032,10 +1032,37 @@ fn alloc_raw(hip: &Arc<ffi::Hip>, bytes: usize) -> anyhow::Result<Buf> {
 
 /// Pinned host RAM mapped into the device address space: the `Buf` address is what kernels read and write over PCIe.
 /// Freed by `PinnedHost` when the last clone drops.
+///
+/// The default is `hipHostMallocNonCoherent`, which lets the GPU cache these pages: the K/V is written and read by
+/// the GPU only, so the missing CPU/GPU coherence is not observable, and the scattered per-cell reads the decode
+/// attention makes are much cheaper (gfx11/Windows: 433 -> 153 us a launch, ~+10% decode end to end).
+/// `STRATA_HIP_HOST_FLAGS=mapped|coherent|default` picks another flag set for an A/B.
 fn alloc_host_buf(hip: &Arc<ffi::Hip>, bytes: usize) -> anyhow::Result<Buf> {
+    let mode = std::env::var("STRATA_HIP_HOST_FLAGS").unwrap_or_default();
+    // `STRATA_KV_HOST` runs attention over this cache on the CPU, which must then see what the GPU wrote.
+    let cpu_reads = std::env::var_os("STRATA_KV_HOST").is_some_and(|v| !v.is_empty());
+    let flags = match mode.as_str() {
+        "mapped" => ffi::HOST_MALLOC_PORTABLE | ffi::HOST_MALLOC_MAPPED,
+        "coherent" => ffi::HOST_MALLOC_COHERENT,
+        "default" => 0,
+        _ if cpu_reads => ffi::HOST_MALLOC_PORTABLE | ffi::HOST_MALLOC_MAPPED,
+        _ => ffi::HOST_MALLOC_NONCOHERENT,
+    };
+    match host_malloc_buf(hip, bytes, flags) {
+        Ok(b) => Ok(b),
+        // A runtime that does not know the non-coherent flag: fall back to the allocation every version has.
+        Err(e) if mode.is_empty() => {
+            crate::say!("hipHostMalloc(non-coherent) failed ({e}); using portable|mapped host memory");
+            host_malloc_buf(hip, bytes, ffi::HOST_MALLOC_PORTABLE | ffi::HOST_MALLOC_MAPPED)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn host_malloc_buf(hip: &Arc<ffi::Hip>, bytes: usize, flags: u32) -> anyhow::Result<Buf> {
     let n = bytes.max(1);
     let mut host: *mut c_void = std::ptr::null_mut();
-    hip.check(unsafe { (hip.host_malloc)(&mut host, n, ffi::HOST_MALLOC_PORTABLE | ffi::HOST_MALLOC_MAPPED) }, "hipHostMalloc")?;
+    hip.check(unsafe { (hip.host_malloc)(&mut host, n, flags) }, "hipHostMalloc")?;
     let mut dev: *mut c_void = std::ptr::null_mut();
     if let Err(e) = hip.check(unsafe { (hip.host_device_ptr)(&mut dev, host, 0) }, "hipHostGetDevicePointer") {
         unsafe { (hip.host_free)(host) };

@@ -24,6 +24,9 @@ pub const MEMCPY_D2H: c_int = 2;
 pub const MEMCPY_D2D: c_int = 3;
 pub const HOST_MALLOC_PORTABLE: u32 = 1;
 pub const HOST_MALLOC_MAPPED: u32 = 2;
+/// AMD-only: the GPU may cache the pages (no snooping); `HOST_MALLOC_COHERENT` is its opposite.
+pub const HOST_MALLOC_NONCOHERENT: u32 = 0x8000_0000;
+pub const HOST_MALLOC_COHERENT: u32 = 0x4000_0000;
 pub const HOST_REGISTER_PORTABLE: u32 = 1;
 /// `hipHostRegisterMapped` (bit 1): the pages get a device address `hipHostGetDevicePointer` returns. HIP's host
 /// KV uses `hipHostMalloc` mapped memory (`alloc_host_buf`), so this stays only for a `hipHostRegister` caller.
