@@ -32,6 +32,8 @@ static N_CU: std::sync::RwLock<Vec<usize>> = std::sync::RwLock::new(Vec::new());
 /// `STRATA_HIP_TIME`: time every launch with events and print the per-kernel totals at exit (debugging: it waits
 /// after each launch, so it measures kernels, not throughput). Pair with `STRATA_HIP_GRAPH=0`.
 static TIME: LazyLock<bool> = LazyLock::new(|| std::env::var_os("STRATA_HIP_TIME").is_some());
+/// `STRATA_HIP_ATT_G`: GQA heads per block forced for decode attention (see `Gpu::attn`).
+static STRATA_ATT_G: LazyLock<Option<usize>> = LazyLock::new(|| std::env::var("STRATA_HIP_ATT_G").ok().and_then(|v| v.parse().ok()));
 
 mod ffi;
 
@@ -837,7 +839,9 @@ impl Gpu {
             scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize, kvt: u64, ns1: usize) -> anyhow::Result<()> {
         if ![64, 128, 256, 512].contains(&hd) { bail!("attention head_dim {hd} unsupported (64, 128, 256 or 512)"); }
         let group = nh / nkv;
-        let g = [8, 4, 2, 1].into_iter().find(|&g| group % g == 0 && g * hd <= 2048).unwrap();
+        // `STRATA_HIP_ATT_G`: force the GQA heads a block serves (1/2/4/8) instead of the largest that fits.
+        let g = STRATA_ATT_G.filter(|&g| g <= 8 && group % g == 0)
+            .unwrap_or_else(|| [8, 4, 2, 1].into_iter().find(|&g| group % g == 0 && g * hd <= 2048).unwrap());
         let ns = if kvt != 0 { ns1 } else { ATT_SPLITS };
         let pz = (nh * ns * (hd + 2)) as i32;
         if gq_min != 0 {
