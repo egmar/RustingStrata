@@ -455,8 +455,11 @@ __device__ __forceinline__ float ue4m3(u32 x) {
 // 8 bytes at 2-aligned p from the three 4-byte words that cover them, shifted when p is not 4-aligned (so the 2
 // bytes after p + 8 must be readable). No branch, so the loads of unrolled superblocks can be issued together.
 __device__ __forceinline__ uint2 ld8a2(const u8* p) {
-    const u8* a = (const u8*)((size_t)p & ~(size_t)3);
-    u32 sh = ((size_t)p & 2) * 8, a0 = ldu32(a), a1 = ldu32(a + 4), a2 = ldu32((const u8*)(((size_t)p + 7) & ~(size_t)3));
+    // The align offset is subtracted as a pointer (GEP), not masked off an integer: an int-to-pointer cast loses the
+    // address space and LLVM then emits flat_load for every weight load the type makes (measured on Q6_K/Q3_K).
+    const size_t off = (size_t)p & 3;
+    const u8* a = p - off;
+    u32 sh = (u32)(off * 8), a0 = ldu32(a), a1 = ldu32(a + 4), a2 = ldu32(a + (off ? 8 : 4));
     return make_uint2(__funnelshift_r(a0, a1, sh), __funnelshift_r(a1, a2, sh));
 }
 // Byte j of the result is 0xFF when bit j of s is set (j < 4).
@@ -1254,8 +1257,6 @@ FTYPES(DEF_FGEMV)
                                            const signed char* xq, long long w2, long long y2, int rows2,        \
                                            float sc1, float sc2 GEMV_ACT_PARAM) {                               \
         extern __shared__ __align__(16) signed char sx[];                                                       \
-        const signed char* xs = xq ? xq : sx;                                                                   \
-        const float* xd = (const float*)(xs + cols);                                                       \
         QS<T>::load();                                                                                          \
         if (!xq) quant_x<P>(x, cols, sx, (float*)(sx + cols));                                           \
         else if (QS<T>::SH) __syncthreads();                                                                    \
@@ -1264,11 +1265,23 @@ FTYPES(DEF_FGEMV)
         int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;                                                      \
         int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw), row = r0;                  \
         size_t rb = ROWB(cols, SBB);                                                                            \
-        if (STRATA_HIP && QR<T>::SPLIT) {  /* as moe_gemv: a warp's rows read together, not one after another */                \
-            for (; row + 3 * nw < r1; row += 4 * nw) gemv_rows_q<T, SBB, P, QS<T>, 4>(w + row * rb, rb, nw, xs, xd, y, row, cols, sc, GEMV_ACT); \
-            for (; row + nw < r1; row += 2 * nw) gemv_rows_q<T, SBB, P, QS<T>, 2>(w + row * rb, rb, nw, xs, xd, y, row, cols, sc, GEMV_ACT); \
-        }                                                                                                       \
-        for (; row < r1; row += nw) gemv_row_q<T, SBB, P, QS<T>>(w + row * rb, xs, xd, y, row, cols, sc, GEMV_ACT); \
+        /* As gemvn: a select between the global xq and the shared sx makes one generic pointer and every load \
+           through it a flat_load. The two paths stay apart so the global one is global_load. */ \
+        if (xq) { \
+            const signed char* xg = xq; const float* xdg = (const float*)(xq + cols); \
+            if (STRATA_HIP && QR<T>::SPLIT) { \
+                for (; row + 3 * nw < r1; row += 4 * nw) gemv_rows_q<T, SBB, P, QS<T>, 4>(w + row * rb, rb, nw, xg, xdg, y, row, cols, sc, GEMV_ACT); \
+                for (; row + nw < r1; row += 2 * nw) gemv_rows_q<T, SBB, P, QS<T>, 2>(w + row * rb, rb, nw, xg, xdg, y, row, cols, sc, GEMV_ACT); \
+            } \
+            for (; row < r1; row += nw) gemv_row_q<T, SBB, P, QS<T>>(w + row * rb, xg, xdg, y, row, cols, sc, GEMV_ACT); \
+        } else { \
+            const signed char* xh = sx; const float* xdh = (const float*)(sx + cols); \
+            if (STRATA_HIP && QR<T>::SPLIT) { \
+                for (; row + 3 * nw < r1; row += 4 * nw) gemv_rows_q<T, SBB, P, QS<T>, 4>(w + row * rb, rb, nw, xh, xdh, y, row, cols, sc, GEMV_ACT); \
+                for (; row + nw < r1; row += 2 * nw) gemv_rows_q<T, SBB, P, QS<T>, 2>(w + row * rb, rb, nw, xh, xdh, y, row, cols, sc, GEMV_ACT); \
+            } \
+            for (; row < r1; row += nw) gemv_row_q<T, SBB, P, QS<T>>(w + row * rb, xh, xdh, y, row, cols, sc, GEMV_ACT); \
+        } \
     }                                                                                                           \
     extern "C" __global__ void moe_gemv_##NAME(const u8* w, const int* ids, long long stride, const float* x,  \
                                                int x_stride, int xg, float* y, int rows, int cols, int rpw,      \
@@ -1378,19 +1391,30 @@ ITYPES(DEF_IGEMVN)
                                             int cols, int rpw, int nt, const signed char* xq, long long xdo,       \
                                             float sc) {                                                         \
         extern __shared__ __align__(16) signed char sx[];                                                       \
-        const signed char* xs = xq ? xq : sx;                                                                   \
-        const float* xd = (const float*)(xs + (xq ? xdo : (long long)nt * cols));                         \
-        if (!xq) for (int t = 0; t < nt; t++)                                                                   \
+        if (!xq) for (int t = 0; t < nt; t++) \
             quant_x<P>(x + (size_t)t * xs_, cols, sx + t * cols, (float*)(sx + nt * cols) + t * (cols >> 5)); \
-        int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;                                                      \
-        int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw);                            \
-        for (int row = r0; row < r1; row += nw) {                                                               \
-            const u8* wr = w + (size_t)ids[row] * ROWB(cols, SBB);                                              \
-            if (nt == 2) gemv_row_qn<T, SBB, P, 2>(wr, xs, xd, y, rows, row, cols, sc);                         \
-            else if (nt == 3) gemv_row_qn<T, SBB, P, 3>(wr, xs, xd, y, rows, row, cols, sc);                    \
-            else if (nt == 4) gemv_row_qn<T, SBB, P, 4>(wr, xs, xd, y, rows, row, cols, sc);                    \
-            else gemv_row_qn<T, SBB, P, 1>(wr, xs, xd, y, rows, row, cols, sc);                                 \
-        }                                                                                                       \
+        int nw = blockDim.x >> 5, warp = threadIdx.x >> 5; \
+        int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw); \
+        /* As gemvn: no select between the global xq and the shared sx, so the global path stays global_load. */ \
+        if (xq) { \
+            const signed char* qs = xq; const float* xd = (const float*)(xq + xdo); \
+            for (int row = r0; row < r1; row += nw) { \
+                const u8* wr = w + (size_t)ids[row] * ROWB(cols, SBB); \
+                if (nt == 2) gemv_row_qn<T, SBB, P, 2>(wr, qs, xd, y, rows, row, cols, sc); \
+                else if (nt == 3) gemv_row_qn<T, SBB, P, 3>(wr, qs, xd, y, rows, row, cols, sc); \
+                else if (nt == 4) gemv_row_qn<T, SBB, P, 4>(wr, qs, xd, y, rows, row, cols, sc); \
+                else gemv_row_qn<T, SBB, P, 1>(wr, qs, xd, y, rows, row, cols, sc); \
+            } \
+        } else { \
+            const signed char* qs = sx; const float* xd = (const float*)(sx + (long long)nt * cols); \
+            for (int row = r0; row < r1; row += nw) { \
+                const u8* wr = w + (size_t)ids[row] * ROWB(cols, SBB); \
+                if (nt == 2) gemv_row_qn<T, SBB, P, 2>(wr, qs, xd, y, rows, row, cols, sc); \
+                else if (nt == 3) gemv_row_qn<T, SBB, P, 3>(wr, qs, xd, y, rows, row, cols, sc); \
+                else if (nt == 4) gemv_row_qn<T, SBB, P, 4>(wr, qs, xd, y, rows, row, cols, sc); \
+                else gemv_row_qn<T, SBB, P, 1>(wr, qs, xd, y, rows, row, cols, sc); \
+            } \
+        } \
     }
 ITYPES(DEF_IGEMVR)
 
