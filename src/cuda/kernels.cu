@@ -1102,6 +1102,40 @@ __device__ __forceinline__ void gemv_row_qn(const u8* __restrict__ w, const sign
     }
 }
 
+// gemv_row_qn over `nm` (<= NM) pairs of (activation row, output slot) given as scalars: one weight row is read once
+// and dotted with every pair, as Vulkan's sb_step_multi groups the duplicate experts of the MTP verify rows. The
+// activation of pair u is row `t_u` of the quantized input, its output slot*ys + row.
+template <int T, int SBB, bool P, class Q, int NM>
+__device__ __forceinline__ void gemv_row_qm(const u8* __restrict__ w, const signed char* qs, const float* xd, float* y,
+                                            int ys, int row, int cols, int q0, int q1, int q2, int q3,
+                                            int t0, int t1, int t2, int t3, int nm, float sc = 1.0f) {
+    int lane = threadIdx.x & 31;
+    float acc[NM] = {};
+    int qq[4] = {q0, q1, q2, q3}, tt[4] = {t0, t1, t2, t3};
+    auto sb = [&](int s) {
+        int lo, hi; float d, m = 0.0f;
+        Q::get(w + (size_t)s * SBB, lane, lo, hi, d, m);
+#pragma unroll
+        for (int u = 0; u < NM; u++) {
+            if (u < nm) {
+                int2 xq = *(const int2*)(qs + (size_t)tt[u] * cols + s * 256 + lane * 8);
+                float dx = xd[(size_t)tt[u] * (cols >> 5) + s * 8 + (lane >> 2)];
+                acc[u] += d * dx * (float)__dp4a(lo, xq.x, __dp4a(hi, xq.y, 0));
+                if (QI<T>::MIN) acc[u] -= m * dx * (float)__dp4a(0x01010101, xq.x, __dp4a(0x01010101, xq.y, 0));
+            }
+        }
+    };
+#pragma unroll 4
+    for (int s = 0; s < cols >> 8; s++) sb(s);
+    if (P && (cols & 255) > lane * 8) sb(cols >> 8);
+#pragma unroll
+    for (int u = 0; u < NM; u++)
+        if (u < nm) {
+            float a = warp_sum(acc[u]);
+            if (lane == 0) y[(size_t)qq[u] * ys + row] = a * sc;
+        }
+}
+
 #define FTYPES(X) X(0, f32, 1024) X(30, bf16, 512) X(43, f8_e4m3, 256) X(144, tq2_t, 68) X(145, tqk6, 52) X(146, tqk7, 60)
 #define ITYPES(X) X(8, q8_0, 272) X(10, q2_k, 84) X(11, q3_k, 110) X(12, q4_k, 144) X(13, q5_k, 176) X(14, q6_k, 210) \
     X(19, iq1_s, 50) X(29, iq1_m, 56) X(16, iq2_xxs, 66) X(17, iq2_xs, 74) X(22, iq2_s, 82) X(18, iq3_xxs, 98) X(21, iq3_s, 110) X(23, iq4_xs, 136) X(20, iq4_nl, 144) X(42, q2_0, 72) X(34, tq1_0, 54) X(143, ptq1_0, 56) X(35, tq2_0, 66) X(2, q4_0, 144) X(6, q5_0, 176) \
@@ -1238,7 +1272,7 @@ FTYPES(DEF_FGEMV)
     }                                                                                                           \
     extern "C" __global__ void moe_gemv_##NAME(const u8* w, const int* ids, long long stride, const float* x,  \
                                                int x_stride, int xg, float* y, int rows, int cols, int rpw,      \
-                                               long long w2, long long y2, const signed char* xq) {            \
+                                               long long w2, long long y2, const signed char* xq, int nm_max) {            \
         extern __shared__ __align__(16) signed char sx[];                                                       \
         int k = blockIdx.y, e = ids[k];                                                                         \
         if (e < 0) return;                                                                                      \
@@ -1253,16 +1287,45 @@ FTYPES(DEF_FGEMV)
             quant_x<P>(x + (size_t)(k / xg) * x_stride, cols, sx, (float*)(sx + cols));                  \
             xs = sx; xd = (const float*)(sx + cols);                                                       \
         }                                                                                                       \
+        /* Duplicate experts of the ntok verify rows share one weight read (Vulkan's MAX_NM): the first slot of \
+           a group computes every slot of it, the others return. nm_max is 0 on CUDA and off by default on HIP. */ \
+        int nslots = (int)gridDim.y, nm = 1, q1 = k, q2 = k, q3 = k; \
+        if (nm_max > 1 && xq != 0 && nslots / (xg > 0 ? xg : 1) > 1 && nslots <= 64) { \
+            __shared__ int s_slot[3], s_nm, s_early; \
+            if (threadIdx.x == 0) { s_nm = 0; s_early = 0; } \
+            __syncthreads(); \
+            for (int j = threadIdx.x; j < nslots; j += blockDim.x) { \
+                if (ids[j] != e) continue; \
+                if (j < k) atomicExch(&s_early, 1); \
+                else if (j > k) { int u = atomicAdd(&s_nm, 1); if (u < 3) s_slot[u] = j; } \
+            } \
+            __syncthreads(); \
+            if (s_early) return; \
+            nm = 1 + (s_nm < 3 ? s_nm : 3); \
+            if (nm > 1) { q1 = s_slot[0]; q2 = nm > 2 ? s_slot[1] : k; q3 = nm > 3 ? s_slot[2] : k; } \
+        } \
         const u8* we = w + e * stride + blockIdx.z * w2;                                                        \
         y = (float*)((char*)y + blockIdx.z * y2);                                                               \
         int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;                                                      \
         int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw), row = r0;                  \
         size_t rb = ROWB(cols, SBB); float* yk = y + (size_t)k * rows;                                          \
+        if (nm > 1) { \
+            /* The activation rows are at the batch base, not at this slot's offset: tt[u] * cols, xd0. */ \
+            const signed char* q0 = xq; const float* xd0 = (const float*)(xq + (size_t)gridDim.y / xg * cols); \
+            int t0 = k / xg, t1 = q1 / xg, t2 = q2 / xg, t3 = q3 / xg; \
+            for (; row < r1; row += nw) { \
+                const u8* wr = we + row * rb; \
+                if (nm == 4) gemv_row_qm<T, SBB, P, QS<T>, 4>(wr, q0, xd0, y, rows, row, cols, k, q1, q2, q3, t0, t1, t2, t3, nm); \
+                else if (nm == 3) gemv_row_qm<T, SBB, P, QS<T>, 3>(wr, q0, xd0, y, rows, row, cols, k, q1, q2, q3, t0, t1, t2, t3, nm); \
+                else gemv_row_qm<T, SBB, P, QS<T>, 2>(wr, q0, xd0, y, rows, row, cols, k, q1, q2, q3, t0, t1, t2, t3, nm); \
+            } \
+        } else { \
         if (STRATA_HIP && QR<T>::SPLIT) {  /* CUDA keeps one row at a time: the multi-row read is measured on gfx1151 only */    \
             for (; row + 3 * nw < r1; row += 4 * nw) gemv_rows_q<T, SBB, P, QS<T>, 4>(we + row * rb, rb, nw, xs, xd, yk, row, cols); \
             for (; row + nw < r1; row += 2 * nw) gemv_rows_q<T, SBB, P, QS<T>, 2>(we + row * rb, rb, nw, xs, xd, yk, row, cols); \
         }                                                                                                       \
         for (; row < r1; row += nw) gemv_row_q<T, SBB, P, QS<T>>(we + row * rb, xs, xd, yk, row, cols);       \
+        } \
     }
 ITYPES(DEF_IGEMV)
 
@@ -1276,21 +1339,34 @@ ITYPES(DEF_IGEMV)
                                             int rpw, int nt, const signed char* xq, long long w2, long long y2, \
                                             int rows2, float sc1, float sc2, long long xdo) {                   \
         extern __shared__ __align__(16) signed char sx[];                                                       \
-        const signed char* xs = xq ? xq : sx;                                                                   \
-        float sc = blockIdx.z ? sc2 : sc1;                                                                      \
-        w += blockIdx.z * w2; y = (float*)((char*)y + blockIdx.z * y2); if (blockIdx.z) rows = ys = rows2;      \
-        const float* xd = (const float*)(xs + (xq ? xdo : (long long)nt * cols));                         \
-        if (!xq) for (int t = 0; t < nt; t++)                                                                   \
-            quant_x<P>(x + (size_t)t * xs_, cols, sx + t * cols, (float*)(sx + nt * cols) + t * (cols >> 5)); \
-        int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;                                                      \
-        int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw);                            \
-        for (int row = r0; row < r1; row += nw) {                                                               \
-            const u8* wr = w + row * ROWB(cols, SBB);                                                         \
-            if (nt == 2) gemv_row_qn<T, SBB, P, 2>(wr, xs, xd, y, ys, row, cols, sc);                           \
-            else if (nt == 3) gemv_row_qn<T, SBB, P, 3>(wr, xs, xd, y, ys, row, cols, sc);                      \
-            else if (nt == 4) gemv_row_qn<T, SBB, P, 4>(wr, xs, xd, y, ys, row, cols, sc);                      \
-            else gemv_row_qn<T, SBB, P, 1>(wr, xs, xd, y, ys, row, cols, sc);                                   \
-        }                                                                                                       \
+        float sc = blockIdx.z ? sc2 : sc1; \
+        w += blockIdx.z * w2; y = (float*)((char*)y + blockIdx.z * y2); if (blockIdx.z) rows = ys = rows2; \
+        int nw = blockDim.x >> 5, warp = threadIdx.x >> 5; \
+        int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw); \
+        /* A select between the global xq and the shared sx makes one generic pointer, and every load through it \
+           becomes flat_load (aperture check, 64-bit address a lane, extra VGPRs). Keep the paths apart so the \
+           global one stays global_load: gemvn_q8_0 had 50 flat b32 + 50 flat b64 before this split. */ \
+        if (xq) { \
+            const signed char* xg = xq; const float* xdg = (const float*)(xq + xdo); \
+            for (int row = r0; row < r1; row += nw) { \
+                const u8* wr = w + row * ROWB(cols, SBB); \
+                if (nt == 2) gemv_row_qn<T, SBB, P, 2>(wr, xg, xdg, y, ys, row, cols, sc); \
+                else if (nt == 3) gemv_row_qn<T, SBB, P, 3>(wr, xg, xdg, y, ys, row, cols, sc); \
+                else if (nt == 4) gemv_row_qn<T, SBB, P, 4>(wr, xg, xdg, y, ys, row, cols, sc); \
+                else gemv_row_qn<T, SBB, P, 1>(wr, xg, xdg, y, ys, row, cols, sc); \
+            } \
+        } else { \
+            for (int t = 0; t < nt; t++) \
+                quant_x<P>(x + (size_t)t * xs_, cols, sx + t * cols, (float*)(sx + nt * cols) + t * (cols >> 5)); \
+            const signed char* xs = sx; const float* xd = (const float*)(sx + (long long)nt * cols); \
+            for (int row = r0; row < r1; row += nw) { \
+                const u8* wr = w + row * ROWB(cols, SBB); \
+                if (nt == 2) gemv_row_qn<T, SBB, P, 2>(wr, xs, xd, y, ys, row, cols, sc); \
+                else if (nt == 3) gemv_row_qn<T, SBB, P, 3>(wr, xs, xd, y, ys, row, cols, sc); \
+                else if (nt == 4) gemv_row_qn<T, SBB, P, 4>(wr, xs, xd, y, ys, row, cols, sc); \
+                else gemv_row_qn<T, SBB, P, 1>(wr, xs, xd, y, ys, row, cols, sc); \
+            } \
+        } \
     }
 ITYPES(DEF_IGEMVN)
 

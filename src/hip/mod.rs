@@ -1490,7 +1490,9 @@ impl Backend for Gpu {
         let (w2, y2) = pair.unwrap_or((0, 0));
         c.grid_dim.2 = if pair.is_some() { 2 } else { 1 };
         if xq != 0 { c.shared_mem_bytes = 0; }
-        launch!(self, &kn, c, w, ids, stride as i64, x, x_stride as i32, xg as i32, y, rows as i32, ncols, rpw, w2, y2, xq);
+        // STRATA_HIP_MOE_NM: duplicate experts of the MTP verify rows share one weight read (as Vulkan's MAX_NM).
+        let nm = if std::env::var_os("STRATA_HIP_MOE_NM").is_some() { 4 } else { 0 };
+        launch!(self, &kn, c, w, ids, stride as i64, x, x_stride as i32, xg as i32, y, rows as i32, ncols, rpw, w2, y2, xq, nm);
         Ok(())
     }
 
