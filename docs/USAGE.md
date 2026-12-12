@@ -180,7 +180,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 | `--vram-margin MB` | not set (512 for the expert slots) | VRAM left free. `512,256` is per device in `--device` order, `0:512,1:256` per GPU index. `/api/load`'s `vram_margin` takes the same three forms. |
 | `--ram-margin MB`, `--max-ram MB` | 512, 0 | Host RAM left free, or an absolute cap. See [LORA.md](LORA.md). |
 | `--cache-ram MB` | 4096 | Host memory for parked conversations. See [Prompt caching](#prompt-caching). |
-| `--kv-offload {off,ram,cache}` | `off` | Qwen4/QSA on Vulkan: the QSA layers' K/V in host RAM, so `--ctx` can pass what VRAM holds. `cache` keeps the selected blocks in VRAM too. See [KV offload](#kv-offload-qsa). |
+| `--kv-offload {off,ram,cache}` | `off` | Qwen4/QSA on Vulkan: the QSA layers' K/V in host RAM, so `--ctx` can pass what VRAM holds. `ram` is `STRATA_KV_HOST`'s sparse-layer placement, set per load and budgeted; `cache` keeps the selected blocks in VRAM too. See [KV offload](#kv-offload-qsa). |
 | `--kv-host-ram MB` | 0 | Cap on host RAM for `--kv-offload ram|cache`; 0 sizes it from `--ctx` and checks the RAM available. |
 | `--kv-vram-tokens N` | 0 (auto) | `--kv-offload cache`: block-cache size in tokens; 0 uses twice the model's indexer budget. |
 | `--arena` | off | Reads the model into RAM at load instead of mapping it, if it fits with 6 GB to spare. |
@@ -285,6 +285,13 @@ and 55% at 28K: its CPU attention reads all 28K rows of each of its 10 attention
 blocks the indexer selects, so the K/V does not have to be resident, and the context is limited by host RAM rather
 than VRAM. The indexer pool stays in VRAM and still grows with `--ctx`.
 
+`ram` is not a second mechanism: the layers go to the same host buffer `STRATA_KV_HOST` allocates, through the same
+prefill staging and decode path. What the flag adds is the choice per load (also through `POST /api/load`), a check
+against `--kv-host-ram` and the RAM available, and a selector by attention type instead of by layer index. On Qwen4
+that selector makes no difference — its only KV-bearing layers are the 10 QSA ones (`blk.3, 7, … 39`; the DeltaNet
+layers hold state, not K/V), so `STRATA_KV_HOST=0` and `--kv-offload ram` move exactly the same buffers. They are
+refused together because each would manage the same cache.
+
 `--kv-offload cache` adds a small VRAM cache of the selected 4-cell blocks. Consecutive tokens select mostly the
 same blocks, so most reads hit VRAM; the rest are copied from host RAM inside the same step. It costs about twice
 the indexer budget in VRAM (`--kv-vram-tokens`). Multi-row draft verify steps read host RAM and invalidate the
@@ -295,11 +302,11 @@ blocks they wrote, so the next decode refills them.
 - Prefill copies one layer's host prefix into a small VRAM staging pair when it fits (about one layer's K/V for
   `--ctx`); if VRAM is short it reads the host cache over PCIe (`STRATA_HA_NO_STAGE` disables the staging).
 - `--kv q8` is recommended: at 1M context ten QSA layers take about 11 GB of host RAM with q8, 21 GB with f16.
-- `ram` reads every selected cell over PCIe and is slower to decode. On an RX 7900 XTX at 8K (Qwen4-35B-A3B IQ4_XS,
-  q8, 64-token decode, 3 reps): in-VRAM decodes 133.8 tok/s, `ram` 118.9 and `cache` 119.8; prefill is
-  2638/2598/2630 tok/s. The block cache hits 89-96% (cold/warm), but does not beat `ram` on this card, so `ram` is
-  the recommended mode for now; `cache` may win where PCIe reads are relatively more expensive. Output is unchanged
-  in both modes (the same values are read, only from another memory).
+- Measurements (RX 7900 XTX, Qwen4-35B-A3B IQ4_XS, `--ctx 32768 --kv q8 --pp 4096 --tg 128 --mtp 0`, 2 reps, same
+  session): in-VRAM decodes 126.0-127.7 tok/s, `STRATA_KV_HOST=0` 114.3, `ram` 113.5 and `cache` 123.5. Prefill is
+  about 3100 tok/s in every mode (both host modes allocate the staging pair). The block cache recovers most of the
+  host-read cost at this depth; at short contexts fewer blocks repeat, so its gain over `ram` is smaller. Output is
+  unchanged in both modes (the same values are read, only from another memory).
 - `--cache-ram` parking copies the K/V into ordinary host memory, so long contexts will not park until that is
   reworked; set `--cache-ram 0` if the duplicate memory matters.
 

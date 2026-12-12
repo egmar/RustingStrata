@@ -223,7 +223,9 @@ struct Engine {
     #[arg(long, default_value_t = 4096)]
     cache_ram: usize,
     /// Keep the QSA layers' KV cache in host RAM instead of VRAM (qwen4exp on Vulkan): a context beyond VRAM.
-    /// `ram` reads the selected cells over PCIe; `cache` also keeps a small VRAM cache of the selected blocks.
+    /// `ram` is the placement `STRATA_KV_HOST` already gives a sparse layer (on Qwen4, whose only KV-bearing layers
+    /// are the QSA ones, it is what `STRATA_KV_HOST=0` does), set per load and sized against `--kv-host-ram`;
+    /// `cache` adds a small VRAM cache of the blocks the indexer selects.
     #[arg(long, default_value = "off", value_parser = ["off", "ram", "cache"])]
     kv_offload: String,
     /// Cap on host RAM for `--kv-offload ram|cache`, in MB. 0 sizes it from `--ctx` and checks the RAM available.
