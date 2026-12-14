@@ -1385,8 +1385,8 @@ impl<'a> GpuModel<'a> {
                     gate: if c.arch == "minicpm5_moe" { Some(lt(il, "attn_gate.weight")?) } else { None },
                     o: lt(il, "attn_output.weight")?,
                     sink: if c.attn_sinks { Some(lt(il, "attn_sinks.weight")?) } else { None },
-                    kc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words(kv0 * kv, c.head_dim) * 2, host, cpu_reads)).collect::<anyhow::Result<_>>()?,
-                    vc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(kv0 * kv, c.head_dim) * 2, host, cpu_reads)).collect::<anyhow::Result<_>>()?,
+                    kc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), gpu.kv_words(kv0 * kv, c.head_dim) * 2, host, cpu_reads)).collect::<anyhow::Result<_>>()?,
+                    vc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), gpu.kv_words_v(kv0 * kv, c.head_dim) * 2, host, cpu_reads)).collect::<anyhow::Result<_>>()?,
                     qsa: if qsa_layer {
                         Some(Qsa {
                             kp: lt(il, "indexer.k_proj.weight")?, qp: lt(il, "indexer.q_proj.weight")?,
@@ -6460,7 +6460,7 @@ mod tests {
 /// memory the GPU reads over PCIe), freeing VRAM for a longer context. `all` = every layer. `host`: this layer's
 /// cache lives in host RAM, from `STRATA_KV_HOST` or a `--kv-offload ram` QSA layer. `cpu_reads`: the CPU decodes
 /// this layer's attention, so the cache must stay coherent with it; otherwise only the GPU reads it.
-fn kv_alloc(gpu: &dyn Backend, il: usize, bytes: usize, host: bool, cpu_reads: bool) -> anyhow::Result<Buf> {
+fn kv_alloc(gpu: &dyn Backend, bytes: usize, host: bool, cpu_reads: bool) -> anyhow::Result<Buf> {
     if !host { gpu.alloc(bytes) }
     else if cpu_reads { gpu.alloc_host(bytes) }
     else { gpu.alloc_host_gpu_reads(bytes) }
