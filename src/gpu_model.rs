@@ -2008,8 +2008,8 @@ impl<'a> GpuModel<'a> {
                     // The paged pool holds these layers' KV instead (kvrt Some): the contiguous caches stay empty.
                     // The paged MTP head (head_paged: layer n_layer rides the pool as the last logical layer) empties
                     // too; an unpaged head (no --kv-stream, EAGLE3, host-KV, turbo) keeps its contiguous cache.
-                    kc: if paged_kv && (il < c.n_layer || head_paged) { vec![] } else { (0..ns).map(|_| if head { gpu.alloc(gpu.kv_words(kv0 * kv, c.head_dim) * 2) } else { kv_alloc(gpu.as_ref(), il, gpu.kv_words(kv0 * kv, c.head_dim) * 2, host, cpu_reads) }).collect::<anyhow::Result<_>>()? },
-                    vc: if paged_kv && (il < c.n_layer || head_paged) { vec![] } else { (0..ns).map(|_| if head { gpu.alloc(gpu.kv_words_v(kv0 * kv, c.head_dim) * 2) } else { kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(kv0 * kv, c.head_dim) * 2, host, cpu_reads) }).collect::<anyhow::Result<_>>()? },
+                    kc: if paged_kv && (il < c.n_layer || head_paged) { vec![] } else { (0..ns).map(|_| if head { gpu.alloc(gpu.kv_words(kv0 * kv, c.head_dim) * 2) } else { kv_alloc(gpu.as_ref(), gpu.kv_words(kv0 * kv, c.head_dim) * 2, host, cpu_reads) }).collect::<anyhow::Result<_>>()? },
+                    vc: if paged_kv && (il < c.n_layer || head_paged) { vec![] } else { (0..ns).map(|_| if head { gpu.alloc(gpu.kv_words_v(kv0 * kv, c.head_dim) * 2) } else { kv_alloc(gpu.as_ref(), gpu.kv_words_v(kv0 * kv, c.head_dim) * 2, host, cpu_reads) }).collect::<anyhow::Result<_>>()? },
                     qsa: if qsa_layer {
                         Some(Qsa {
                             kp: lt_mat(il, "indexer.k_proj.weight")?, qp: lt_mat(il, "indexer.q_proj.weight")?,
@@ -9748,7 +9748,7 @@ fn home_experts(m: &Model, gpu: &dyn Backend, layers: impl Iterator<Item = usize
 /// memory the GPU reads over PCIe), freeing VRAM for a longer context. `all` = every layer. `host`: this layer's
 /// cache lives in host RAM, from `STRATA_KV_HOST` or a `--kv-offload ram` QSA layer. `cpu_reads`: the CPU decodes
 /// this layer's attention, so the cache must stay coherent with it; otherwise only the GPU reads it.
-fn kv_alloc(gpu: &dyn Backend, il: usize, bytes: usize, host: bool, cpu_reads: bool) -> anyhow::Result<Buf> {
+fn kv_alloc(gpu: &dyn Backend, bytes: usize, host: bool, cpu_reads: bool) -> anyhow::Result<Buf> {
     if !host { gpu.alloc(bytes) }
     else if cpu_reads { gpu.alloc_host(bytes) }
     else { gpu.alloc_host_gpu_reads(bytes) }
