@@ -1824,7 +1824,7 @@ impl Vk {
         let mut st = self.0.st();
         st.bufs.insert(addr, (buf, bytes, heap));
         let mut ptr = std::ptr::null_mut();
-        if map {
+        if host {
             ptr = unsafe { self.0.dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }?.cast::<u8>();
             if home {
                 owner.host = ptr as usize;

@@ -50,7 +50,9 @@ impl Cache {
         let v_row = gpu.kv_words_v(kv, hd) * 2;
         // The copy kernel moves a block in 8-byte words.
         anyhow::ensure!(k_row % 8 == 0 && v_row % 8 == 0, "KV offload cache: a row of {k_row}/{v_row} bytes is not 8-byte aligned");
-        anyhow::ensure!(slots > qsa.top, "KV offload cache: {slots} slots for {} selected blocks", qsa.top + 1);
+        // A gather pins at most `top + 1` selected blocks (top full blocks plus a tail block), so `top + 2` slots
+        // always leave one free or evictable slot per miss: a fault (every slot pinned) is impossible.
+        anyhow::ensure!(slots > qsa.top + 1, "KV offload cache: {slots} slots for {} selected blocks", qsa.top + 1);
         anyhow::ensure!(slots <= 4096, "KV offload cache: {slots} slots exceed the shader's 4096-slot limit");
         let mut out = Vec::with_capacity(ns);
         for s in 0..ns {
@@ -105,9 +107,14 @@ impl Cache {
         let last = (pos + nt) / QSA_POOL;
         let Some(s) = self.slots.get(slot) else { return Ok(()) };
         for l in s.layers.iter().flatten() {
-            let at = first * 4;
-            let n = ((last + 1 - first) * 4).min(l.pt.len().saturating_sub(at)).min(self.zero.len());
-            if n > 0 { gpu.dtod(&self.zero, 0, &l.pt, at, n)?; }
+            let mut at = first * 4;
+            let mut n = ((last + 1 - first) * 4).min(l.pt.len().saturating_sub(at));
+            while n > 0 {
+                let c = n.min(self.zero.len());
+                gpu.dtod(&self.zero, 0, &l.pt, at, c)?;
+                at += c;
+                n -= c;
+            }
         }
         Ok(())
     }
