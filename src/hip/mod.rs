@@ -58,6 +58,9 @@ thread_local! {
 /// `STRATA_HIP_TIME`: time every launch with events and print the per-kernel totals at exit (debugging: it waits
 /// after each launch, so it measures kernels, not throughput). Pair with `STRATA_HIP_GRAPH=0`.
 static TIME: LazyLock<bool> = LazyLock::new(|| std::env::var_os("STRATA_HIP_TIME").is_some());
+/// `STRATA_HIP_VERIFY_ROWS`: verify batch cap, 8 by default (the wide pre-quantized integer GEMV path; measured
+/// best on both greedy and sampled workloads); set 4 for the old narrow path.
+static VERIFY_ROWS: LazyLock<usize> = LazyLock::new(|| std::env::var("STRATA_HIP_VERIFY_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(8).clamp(4, 8));
 /// `STRATA_HIP_ATT_G`: GQA heads per block forced for decode attention (see `Gpu::attn`).
 static STRATA_ATT_G: LazyLock<Option<usize>> = LazyLock::new(|| std::env::var("STRATA_HIP_ATT_G").ok().and_then(|v| v.parse().ok()));
 
@@ -194,8 +197,10 @@ fn source(k_mode: u32, v_mode: u32, hip_wmma: bool) -> String {
     let join = |v: Vec<String>| v.join(",");
     // `STRATA_HIP_DPP=0` keeps `__shfl_xor` (ds_bpermute) for the xor shuffles; the define is in the source, so the cache key sees it.
     let dpp = if std::env::var("STRATA_HIP_DPP").is_ok_and(|v| v == "0") { "#define STRATA_HIP_DPP 0\n" } else { "" };
+    // STRATA_HIP_IQ4_LUT=0 keeps the register dequant path; the define is in the source, so the cache key sees it.
+    let iq4_lut = if std::env::var("STRATA_HIP_IQ4_LUT").is_ok_and(|v| v == "0") { "#define STRATA_HIP_IQ4_LUT 0\n" } else { "#define STRATA_HIP_IQ4_LUT 1\n" };
     format!(
-        "{}{}\n\
+        "{}{}{}\n\
          __device__ const unsigned long long iq2xs_grid[512] = {{{}}};\n\
          __device__ const unsigned long long iq2xxs_grid[256] = {{{}}};\n\
          __device__ const unsigned long long iq2s_grid[1024] = {{{}}};\n\
@@ -209,6 +214,7 @@ fn source(k_mode: u32, v_mode: u32, hip_wmma: bool) -> String {
          #define GEMM_BM {}\n#define GEMM_BK {}\n#define GEMM_MIN_BLOCKS 1\n#define GEMV_LOADW {}\n#define MMA_AMD {}\n\
          #define FA_BQ {}\n#define FA_BK {}\n{}",
         dpp,
+        iq4_lut,
         include_str!("compat.h"),
         join(IQ2XS_GRID.iter().map(|v| format!("{v:#x}ULL")).collect()),
         join(IQ2XXS_GRID.iter().map(|v| format!("{v:#x}ULL")).collect()),
@@ -593,9 +599,9 @@ impl Gpu {
         // Pinned ring for large host-to-device copies.
         let staging = Staging::new(&hip)?;
         let pci = hip.pci_bus_id(device as i32);
-        // `--kv-offload` needs host RAM the card reads over PCIe: probe it once, so a failure refuses the flag
-        // with a clear message instead of failing a large cache allocation later.
-        let host_kv = alloc_host_buf(&hip, 4096, true).is_ok();
+        // `--kv-offload` needs host RAM the card reads over PCIe (`alloc_host_gpu_reads`, non-coherent): probe that
+        // path once, so a failure refuses the flag with a clear message instead of failing a large cache allocation later.
+        let host_kv = alloc_host_buf(&hip, 4096, false).is_ok();
         let timing = if *TIME { Some(Timing::new(&hip)?) } else { None };
         let sms = hip.attribute(ffi::ATTR_MULTIPROCESSOR_COUNT, device as i32).unwrap_or(16).max(1) as usize;
         let wm = hip_wmma && wmma_arch(&arch);
@@ -831,9 +837,10 @@ impl Gpu {
     /// `pair.1` (token stride `pair.2`). `hsc` != 0: hc_silu fused into the store of `w` (the kernels' hsc).
     fn gemvq_pair(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize,
                   pair: (i64, i64, i32, f32), z: u32, hsc: f32) -> anyhow::Result<()> {
-        // gemvn takes 4 inputs at most. A larger batch (step_rows, Inkling 2's draft verify: up to 16 rows) runs 4 at
-        // a time; a part of a quantized x reads its rows and scales where the whole batch's layout put them.
-        if nt > 4 {
+        // Batches above 4 run 4 at a time unless the opt-in wide path takes up to 8 pre-quantized integer inputs in
+        // one launch; a split part reads its rows and scales where the whole batch's layout put them.
+        let wide = *VERIFY_ROWS >= 8 && (5..=8).contains(&nt) && xq != 0 && !w.ty.float_x();
+        if nt > 4 && !wide {
             for t0 in (0..nt).step_by(4) {
                 let (xt, yt) = (x + 4 * (t0 * x_stride) as u64, y + 4 * (t0 * y_stride) as u64);
                 // The second matrix writes at y + pair.1 with a token stride of its own row count.
@@ -846,7 +853,7 @@ impl Gpu {
         self.gemvq_part(w, x, x_stride, xq, (nt * w.cols) as i64, y, y_stride, nt, pair, z, hsc)
     }
 
-    /// `gemvq_pair` of at most 4 rows; a given xq has its scales `xdo` bytes after it.
+    /// `gemvq_pair` of at most 4 rows, or 8 on the wide path; a given xq has its scales `xdo` bytes after it.
     fn gemvq_part(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, xdo: i64, y: u64, y_stride: usize, nt: usize, pair: (i64, i64, i32, f32), z: u32, hsc: f32) -> anyhow::Result<()> {
         if nt == 0 { bail!("gemvn: no inputs"); }
         let (ncols, k1) = Self::gemv_cols("gemv", w.ty, w.cols)?;
@@ -945,7 +952,7 @@ impl Gpu {
         if ![64, 128, 256, 512].contains(&hd) { bail!("attention head_dim {hd} unsupported (64, 128, 256 or 512)"); }
         let group = nh / nkv;
         // `STRATA_HIP_ATT_G`: force the GQA heads a block serves (1/2/4/8) instead of the largest that fits.
-        let g = STRATA_ATT_G.filter(|&g| g <= 8 && group % g == 0)
+        let g = STRATA_ATT_G.filter(|&g| g <= 8 && group % g == 0 && g * hd <= 2048)
             .unwrap_or_else(|| [8, 4, 2, 1].into_iter().find(|&g| group % g == 0 && g * hd <= 2048).unwrap());
         let ns = if kvt != 0 { ns1 } else { ATT_SPLITS };
         // Fewer blocks than CUs: half the heads a block, once. The kernel is bound by a CU's ALUs, not by the reads
@@ -1714,6 +1721,7 @@ impl Backend for Gpu {
     }
 
     fn supports_gemv_rows(&self) -> bool { true }
+    fn verify_rows(&self) -> usize { *VERIFY_ROWS }
 
     fn gemv_rows(&self, w: &GpuTensor, x: u64, ids: u64, n_rows: usize, y: u64) -> anyhow::Result<()> {
         self.gemv_rows_n(w, x, w.cols, 0, ids, n_rows, y, 1)

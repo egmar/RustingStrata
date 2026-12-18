@@ -644,14 +644,24 @@ impl ExpertCache {
     pub fn record(&mut self, il: usize, ids: &[i32]) {
         self.recorded = true;
         for &e in ids {
-            self.counts[il * self.n_expert + e as usize] += 1.0;
-            self.long[il * self.n_expert + e as usize] += 1.0;
+            // A mailbox read that raced the GPU's publish can hand back garbage ids; skip them rather than
+            // panic the server (the placement counters just miss a sample). See CpuWorker::routing.
+            if e < 0 || e as usize >= self.n_expert { continue; }
+            let i = il * self.n_expert + e as usize;
+            if i >= self.counts.len() { continue; }
+            self.counts[i] += 1.0;
+            self.long[i] += 1.0;
         }
     }
 
     /// Routing of a prefill chunk, for `settle`.
     pub fn record_prompt(&mut self, il: usize, ids: &[i32]) {
-        for &e in ids { self.prompt[il * self.n_expert + e as usize] += 1.0; }
+        for &e in ids {
+            if e < 0 || e as usize >= self.n_expert { continue; }
+            let i = il * self.n_expert + e as usize;
+            if i >= self.prompt.len() { continue; }
+            self.prompt[i] += 1.0;
+        }
     }
 
     /// After a prefill: the prompt's routing joins `counts`, scaled back to steady-state size, and the placement

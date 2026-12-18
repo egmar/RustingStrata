@@ -302,13 +302,15 @@ blocks they wrote, so the next decode refills them.
   | Backend | In VRAM (prefill / decode) | `ram` | `cache` |
   |---|---|---|---|
   | Vulkan | 2275 / 133.9 | 2275 / 118.9 | 2283 / 117.6 |
-  | HIP | 2529 / 85.7 | 2500 / 78.5 | 2498 / 84.9 |
+  | HIP (pre-non-coherent) | 2529 / 85.7 | 2500 / 78.5 | 2498 / 84.9 |
 
   At 8K (64-token decode, 3 reps) Vulkan measures 2638 / 133.8 in VRAM, 2598 / 118.9 with `ram` and 2630 / 119.8
   with `cache`. At 16K the block cache hits ~83% of the selected blocks (89-96% cold/warm at 8K); it stays within a
-  few percent of `ram` on both backends, so `ram` is the recommended mode for now; `cache` may win where PCIe reads
-  are relatively more expensive. Output is unchanged in both modes (the same values are read, only from another
-  memory).
+  few percent of `ram` on Vulkan, so `ram` is the recommended mode for now; `cache` may win where PCIe reads
+  are relatively more expensive. The HIP row above predates the non-coherent host allocation (upstream PR 417);
+  once host reads are non-coherent, `cache` ≈ `ram` on HIP too — the block cache is not a win on this machine
+  regardless of the older table. Output is unchanged in both
+  modes (the same values are read, only from another memory).
 - `--cache-ram` parking copies the K/V into ordinary host memory, so long contexts will not park until that is
   reworked; set `--cache-ram 0` if the duplicate memory matters.
 
@@ -401,6 +403,15 @@ flags work with the Qwen-family models only.
   have one and which need `--mtp-model`.
 - Drafts pay only when most experts are in VRAM. With CPU experts on most tokens, `--mtp 1` decodes slower than no
   drafts.
+- HIP's wide verify path is the default: `STRATA_HIP_VERIFY_ROWS` caps the verify batch at 8 rows (default; set
+  `4` for the old narrow path) and uses the pre-quantized integer GEMV path for five to eight rows.
+  `STRATA_MTP_ADAPT_RATIO` grades the draft depth by the recent accepted fraction (rather than only whether any
+  token was accepted), stepping fully resident MTP down through 4, 2 and 1 when acceptance stays low; it defaults
+  to `67` (67% required). Numeric values set that percentage, `1` keeps the old 50% threshold, and `0` disables
+  ratio grading (the any-acceptance window). Both were measured on the Qwen4-35B-A3B IQ4_XS benchmark config
+  (2026-12-18): usual command with no env vars gains +17.8% direct greedy at the calibrated MTP 4 (+29% with
+  `--mtp 5`), +5.2% short and +16.2% long coding vs upstream 55905881; partial-MoE and EAGLE3 runs keep their
+  older grading paths.
 - Drafts keep the sampling distribution. Greedy output can differ at a near tie. A request with a grammar or a logit
   bias runs without drafts.
 - `--draft-model` takes a DFlash or DFlash2 draft made for this target, or a smaller model with the same vocabulary. It

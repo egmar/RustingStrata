@@ -705,12 +705,12 @@ impl Inner {
     /// A buffer usable by kernels (device address) and copies, of at least `bytes`, in the first memory of `wants`
     /// (`DEVICE`, `HOST` or `BAR`) there is.
     fn buffer(&self, bytes: usize, wants: &[vk::MemoryPropertyFlags]) -> anyhow::Result<(vk::Buffer, vk::DeviceMemory)> {
-        self.buffer_ex(bytes, wants, false)
+        self.buffer_ex(bytes, wants)
     }
 
-    /// `buffer`, skipping `DEVICE_LOCAL` memory when `host` is set: a ReBAR/SAM card reports memory types that are
-    /// both device-local and host-visible, and host KV must not land in the VRAM aperture.
-    fn buffer_ex(&self, bytes: usize, wants: &[vk::MemoryPropertyFlags], _host: bool) -> anyhow::Result<(vk::Buffer, vk::DeviceMemory)> {
+    /// `buffer` under the same name; the DEVICE_LOCAL exclusion for HOST wants lives in `mem_type_ok`
+    /// (`igpu || !f.contains(DEVICE_LOCAL) || want.contains(DEVICE_LOCAL)`), which `buffer_ex` delegates to via `ok`.
+    fn buffer_ex(&self, bytes: usize, wants: &[vk::MemoryPropertyFlags]) -> anyhow::Result<(vk::Buffer, vk::DeviceMemory)> {
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC
             | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
             | if self.cr.is_some() { vk::BufferUsageFlags::CONDITIONAL_RENDERING_EXT } else { vk::BufferUsageFlags::empty() };
@@ -1105,9 +1105,10 @@ impl Vk {
         self.buf_ex(bytes, wants, false)
     }
 
-    /// `buf`, with `host` refusing `DEVICE_LOCAL` memory (`alloc_host`: system RAM, never the VRAM aperture).
+    /// `buf`, with `host_ram` marking host RAM (`alloc_host`: system RAM, never the VRAM aperture); the DEVICE_LOCAL
+    /// exclusion for HOST wants is in `mem_type_ok`, not here.
     fn buf_ex(&self, bytes: usize, wants: &[vk::MemoryPropertyFlags], host_ram: bool) -> anyhow::Result<(Buf, *mut u8)> {
-        let (buf, mem) = self.0.buffer_ex(bytes, wants, host_ram)?;
+        let (buf, mem) = self.0.buffer_ex(bytes, wants)?;
         let map = wants != DEVICE;
         let addr = unsafe { self.0.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
         let owner = Mem { vk: self.0.clone(), buf, mem, addr, device_bytes: if host_ram { 0 } else { bytes } };
@@ -1301,8 +1302,8 @@ impl Backend for Vk {
     /// GPU kernels read over PCIe, so the VRAM it would take is free for experts. There is no CPU decode attention
     /// here (`attn_host` keeps the default): decode runs the usual GPU kernels on the host-backed buffers, which
     /// costs PCIe reads per attended row — little for sparse-attention layers, the whole cache for dense ones.
-    /// `buffer_ex` refuses DEVICE_LOCAL memory, so a ReBAR/SAM aperture cannot take it; no margin check: host memory
-    /// is not VRAM.
+    /// `mem_type_ok` refuses DEVICE_LOCAL memory for HOST wants, so a ReBAR/SAM aperture cannot take it; no margin
+    /// check: host memory is not VRAM.
     fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> {
         let p = unsafe { self.0.instance.get_physical_device_properties(self.0.pd) };
         // VK_KHR_maintenance3 moved the per-allocation limit out of the base limits.
