@@ -719,6 +719,7 @@ struct MtpHead {
     /// still to be written; the next `spec_step` writes them in its first draft pass.
     pend: Vec<u32>,
     /// 12-step rolling window of draft acceptance bits (LSB = latest step), used for adaptive speculative depth.
+    /// With `STRATA_MTP_ADAPT_RATIO`, a bit means the draft met the configured acceptance percentage instead of any acceptance.
     adapt_window: u16,
     /// Remaining plain/one-token bypass steps before probing MTP/EAGLE3 again after low acceptance.
     adapt_skip: u8,
@@ -738,12 +739,59 @@ fn graded_draft_len(k: usize, hits12: u32, hi: u32, mid: u32) -> usize {
     if hits12 >= hi { k } else if hits12 >= mid { k.min(2) } else { 1 }
 }
 
+/// Optional ratio-based MTP grading: the rolling window records whether each draft met the configured acceptance
+/// percentage, rather than merely whether one token was accepted. `1` keeps the original 50% threshold; other values
+/// are percentages from 1 to 100. Fully resident MTP steps down through 4, 2, then 1 as the ratio stays low.
+fn parse_ratio_adaptive(s: &str) -> Option<u32> {
+    if s == "1" { return Some(50); }
+    let percent = s.parse::<u32>().ok()?;
+    (percent > 0 && percent <= 100).then_some(percent)
+}
+
+fn ratio_adaptive() -> Option<u32> {
+    static PERCENT: std::sync::LazyLock<Option<u32>> = std::sync::LazyLock::new(|| {
+        // Default 67: the measured best acceptance threshold on both greedy and sampled workloads (sweeps of
+        // 50/67/75/80 at MTP 3-8); the verify path is lossless, so this only trades draft depth for speed.
+        // `STRATA_MTP_ADAPT_RATIO=0` disables the ratio policy (old any-acceptance window), other values override.
+        match std::env::var("STRATA_MTP_ADAPT_RATIO") {
+            Ok(v) => parse_ratio_adaptive(&v),
+            Err(_) => Some(67),
+        }
+    });
+    *PERCENT
+}
+
+fn ratio_accepted(n: usize, k: usize, percent: u32) -> bool {
+    n * 100 >= k * percent as usize
+}
+
+/// Shift the rolling acceptance window with the bit semantics of the grading path that reads it: the
+/// ratio grade where the ratio policy actually grades (fully resident MTP, always shifts), else the
+/// any-acceptance bit the partial-MoE/EAGLE3 thresholds were tuned on (which does not shift on a fully
+/// rejected step). A ratio default must not change the window semantics of the paths that do not use it.
+fn record_window(window: &mut u16, n: usize, k: usize, partially_resident: bool, is_eagle: bool) {
+    let bit = match ratio_adaptive() {
+        Some(percent) if !partially_resident && !is_eagle => u16::from(ratio_accepted(n, k, percent)),
+        _ if n > 0 => 1,
+        _ => return,
+    };
+    *window = ((*window << 1) | bit) & 0x0FFF;
+}
+
+fn ratio_draft_len(k: usize, hits12: u32) -> usize {
+    if k <= 1 { return k; }
+    if hits12 >= 10 { k } else if hits12 >= 6 { k.min(4) } else if hits12 >= 3 { k.min(2) } else { 1 }
+}
+
 /// Draft depth after the recent acceptance window. Partial-MoE runs are more sensitive because a verify pass can
 /// spill experts to the CPU; fully resident runs only give up depth when acceptance has really collapsed.
 /// Optional `STRATA_MTP_ADAPT_THRESH=hi,mid` (e.g. `7,5`) enables a graded curve on partially-resident MTP runs:
 /// `hits12 >= hi` -> `k`, `hits12 >= mid` -> `k.min(2)`, else `1` (default `(11, 11)` matches prior behavior).
 fn adaptive_draft_len(k: usize, hits12: u32, hits6: u32, partially_resident: bool, is_eagle: bool) -> usize {
     if k <= 1 { return k; }
+    if ratio_adaptive().is_some() && !partially_resident && !is_eagle {
+        return ratio_draft_len(k, hits12);
+    }
     if partially_resident && !is_eagle {
         static THRESH: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
         let (hi, mid) = *THRESH.get_or_init(|| {
@@ -1372,7 +1420,7 @@ impl<'a> GpuModel<'a> {
             let off_layers = range.clone().filter(|&il| offload && qsa_layer(il)).count();
             let cache = if opts.kv_cache {
                 let top = c.idx_top_k / QSA_POOL;
-                let blocks = if opts.kv_vram_tokens > 0 { (opts.kv_vram_tokens / QSA_POOL).max(top + 1) } else { 2 * (top + 1) + 8 };
+                let blocks = if opts.kv_vram_tokens > 0 { (opts.kv_vram_tokens / QSA_POOL).max(top + 2) } else { 2 * (top + 1) + 8 };
                 let (kr, vr) = (gpu.kv_words(kv, c.head_dim) * 2, gpu.kv_words_v(kv, c.head_dim) * 2);
                 (blocks * QSA_POOL * (kr + vr) + 2 * (ctx / QSA_POOL) * 4 + blocks * 4 + blocks * 8 + 6 * 4 + 120) * off_layers
             } else { 0 };
@@ -1964,7 +2012,7 @@ impl<'a> GpuModel<'a> {
             ensure!(!(0..c.n_layer).filter(|&il| qsa_layer(il)).any(|il| c.swa.get(il).copied().unwrap_or(false)),
                 "--kv-offload cache: sliding-window QSA layers are not supported yet");
             let auto = 2 * (q.top + 1) + 8;
-            let want = if opts.kv_vram_tokens > 0 { (opts.kv_vram_tokens / QSA_POOL).max(q.top + 1) } else { auto };
+            let want = if opts.kv_vram_tokens > 0 { (opts.kv_vram_tokens / QSA_POOL).max(q.top + 2) } else { auto };
             Some(kv_offload::Cache::new(&*gpu, &layers, range.start, ns, q, want, kv, c.head_dim)?)
         } else { None };
         if let Some(c) = &offload_cache {
@@ -5070,7 +5118,7 @@ impl<'a> GpuModel<'a> {
         let h = self.tail_mut().mtp.as_mut().unwrap();
         h.pos = hp + 1;
         h.pend = toks[1..=n].to_vec();
-        h.adapt_window = ((h.adapt_window << 1) | u16::from(n > 0)) & 0x0FFF;
+        record_window(&mut h.adapt_window, n, k_eff, partially_resident, is_eagle);
         if adaptive && n == 0
             && adaptive_pause_after_miss(hits12, hits6, partially_resident, is_eagle)
         {
@@ -5159,6 +5207,10 @@ impl<'a> GpuModel<'a> {
         let hid = self.row_ptr(row + 1 - nf);
         self.mtp_run(&first, hid, false)?;
 
+        // Window-bit semantics must match the grading path that reads them (see `window_bit`); computed
+        // before the mutable head borrow at the recording site below.
+        let partially_resident = self.parts().any(|p| p.cache.as_ref().is_some_and(|c| !c.fully_resident()));
+        let is_eagle = self.tail().mtp.as_ref().is_some_and(|mh| mh.eagle.is_some());
         let m = draft.len();
         let mut toks = Vec::with_capacity(1 + m);
         toks.push(t);
@@ -5175,10 +5227,8 @@ impl<'a> GpuModel<'a> {
         let h = self.tail_mut().mtp.as_mut().unwrap();
         h.pos = hp + 1;
         h.pend = toks[1..=n].to_vec();
-        if n > 0 {
-            h.adapt_window = ((h.adapt_window << 1) | 1) & 0x0FFF;
-            h.adapt_skip = 0;
-        }
+        record_window(&mut h.adapt_window, n, m, partially_resident, is_eagle);
+        if n > 0 { h.adapt_skip = 0; }
         toks.truncate(n + 1);
         if let Some(ng) = self.ngram.as_mut() { ng.accept(&toks); }
         Ok((toks, next, n))
@@ -6172,8 +6222,8 @@ impl<'a> GpuModel<'a> {
 #[cfg(test)]
 mod tests {
     use super::{
-        adaptive_draft_len, adaptive_pause_after_miss, dflash_gate_max, graded_draft_len, parse_mtp_adapt_thresh, DraftGate, GpuModel,
-        split_ends, split_shares, tally, KV_START,
+        adaptive_draft_len, adaptive_pause_after_miss, dflash_gate_max, graded_draft_len, parse_mtp_adapt_thresh,
+        parse_ratio_adaptive, ratio_accepted, ratio_draft_len, DraftGate, GpuModel, split_ends, split_shares, tally, KV_START,
     };
     use crate::backend::GpuTensor;
     use crate::gguf::Gguf;
@@ -6488,6 +6538,26 @@ mod tests {
         assert_eq!(graded_draft_len(3, 6, 7, 5), 2);
         assert_eq!(graded_draft_len(3, 5, 7, 5), 2);
         assert_eq!(graded_draft_len(3, 4, 7, 5), 1);
+        // Ratio mode keeps full depth only while enough recent drafts met the acceptance threshold.
+        assert_eq!(parse_ratio_adaptive("1"), Some(50));
+        assert_eq!(parse_ratio_adaptive("67"), Some(67));
+        assert_eq!(parse_ratio_adaptive("100"), Some(100));
+        assert_eq!(parse_ratio_adaptive("0"), None);
+        assert_eq!(parse_ratio_adaptive("101"), None);
+        assert_eq!(parse_ratio_adaptive("bad"), None);
+        assert!(ratio_accepted(1, 2, 50));
+        assert!(!ratio_accepted(1, 2, 67));
+        assert!(ratio_accepted(3, 4, 75));
+        assert!(!ratio_accepted(2, 3, 67));
+        assert_eq!(ratio_draft_len(7, 12), 7);
+        assert_eq!(ratio_draft_len(7, 10), 7);
+        assert_eq!(ratio_draft_len(7, 9), 4);
+        assert_eq!(ratio_draft_len(7, 6), 4);
+        assert_eq!(ratio_draft_len(7, 5), 2);
+        assert_eq!(ratio_draft_len(7, 3), 2);
+        assert_eq!(ratio_draft_len(7, 2), 1);
+        assert_eq!(ratio_draft_len(3, 6), 3);
+        assert_eq!(ratio_draft_len(1, 0), 1);
     }
 
     #[test]
@@ -6795,9 +6865,9 @@ mod tests {
 }
 
 /// `STRATA_KV_HOST=N`: the KV cache of the attention layers from block N on lives in host RAM (mapped pinned
-/// memory the GPU reads over PCIe), freeing VRAM for a longer context. `all` = every layer. `host`: this layer's
-/// cache lives in host RAM, from `STRATA_KV_HOST` or a `--kv-offload ram` QSA layer. `cpu_reads`: the CPU decodes
-/// this layer's attention, so the cache must stay coherent with it; otherwise only the GPU reads it.
+/// memory the GPU reads over PCIe), freeing VRAM for a longer context. `host`: this layer's cache lives in host
+/// RAM, from `STRATA_KV_HOST` or a `--kv-offload ram` QSA layer. `cpu_reads`: the CPU decodes this layer's
+/// attention, so the cache must stay coherent with it; otherwise only the GPU reads it.
 fn kv_alloc(gpu: &dyn Backend, bytes: usize, host: bool, cpu_reads: bool) -> anyhow::Result<Buf> {
     if !host { gpu.alloc(bytes) }
     else if cpu_reads { gpu.alloc_host(bytes) }

@@ -147,7 +147,7 @@ fn moe_gemv_selects_experts() {
 }
 
 /// Achieved GEMV bandwidth per type (one dense matrix per type, plus 8-expert MoE GEMVs). Run with --ignored.
-/// gemvn over 1 to 6 inputs (more than 4 run 4 at a time) equals gemv per input, bit for bit, for every type.
+/// gemvn over 1 to 8 inputs (the default splits above 4; HIP's opt-in wide path takes 8) equals gemv per input, bit for bit, for every type.
 /// gemvq reads only xq for an integer type, so it gets a zero x there.
 #[test]
 fn gemvn_matches_gemv() {
@@ -163,17 +163,17 @@ fn gemvn_matches_gemv() {
             if info.dims.len() != 2 || info.dims[0] % 256 != 0 || !seen.insert(ty.name()) { continue; }
             let t = w.get(name).unwrap();
             let dt = gpu.upload(&t).unwrap();
-            let x: Vec<f32> = (0..6).flat_map(|i| xs(t.cols + i).into_iter().skip(i)).collect();
+            let x: Vec<f32> = (0..8).flat_map(|i| xs(t.cols + i).into_iter().skip(i)).collect();
             let dx = up(gpu, &x);
             let zx = up(gpu, &vec![0f32; x.len()]);
             let xin = if ty.float_x() { dx.addr() } else { zx.addr() };
             let mut want = vec![];
-            for i in 0..6u64 {
+            for i in 0..8u64 {
                 let dy = gpu.zeros::<f32>(t.rows).unwrap();
                 gpu.gemv(&dt, dx.addr() + 4 * i * t.cols as u64, dy.addr()).unwrap();
                 want.extend(down::<f32>(gpu, &dy));
             }
-            for nt in 1..=6 {
+            for nt in 1..=8 {
                 let dy = gpu.zeros::<f32>(nt * t.rows).unwrap();
                 gpu.gemvn(&dt, dx.addr(), t.cols, dy.addr(), t.rows, nt).unwrap();
                 assert_eq!(down::<f32>(gpu, &dy), want[..nt * t.rows], "{} {name} nt {nt}", ty.name());
@@ -209,7 +209,7 @@ fn gemvn_matches_gemv() {
                 let sub_want: Vec<f32> = subset.iter().map(|&r| want[r as usize]).collect();
                 assert_eq!(down::<f32>(gpu, &dys), sub_want, "{} {name} gemv_rows", ty.name());
                 // Several inputs (more than 4 run 4 at a time), x quantized in the kernel or pre-quantized by quant_xq.
-                for nt in 1..=6usize {
+                for nt in 1..=8usize {
                     let n = subset.len();
                     let nt_want: Vec<f32> = (0..nt).flat_map(|i| subset.iter().map(move |&r| (i, r))).map(|(i, r)| want[i * t.rows + r as usize]).collect();
                     let dy = gpu.zeros::<f32>(nt * n).unwrap();

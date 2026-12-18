@@ -1025,8 +1025,9 @@ fn qwen4exp_qsa_gpu_matches_cpu() {
                 err += diff / range / got.len() as f32;
             }
             // The bound was measured on CUDA (0.037). Vulkan's GEMM/attention kernels round differently; an IQ4_XS
-            // Qwen4 file measures 0.052 with every argmax equal.
-            let bound = if bk == "vulkan" { 0.06 } else { 0.05 };
+            // Qwen4 file measures 0.052 with every argmax equal. HIP rounds the same way on this file: 0.0517 at
+            // both HEAD 9e301afe and with the IQ4_XS shared LUT on or off (bit-exact), so it gets Vulkan's bound.
+            let bound = if bk == "vulkan" || bk == "hip" { 0.06 } else { 0.05 };
             assert!(err < bound, "{bk} chunk {chunk}: mean relative error {err}");
         }
     }
@@ -1041,7 +1042,7 @@ fn qwen4exp_qsa_offload_matches_vram() {
     // One expert placement for every run (see `qwen4exp_qsa_offload_slots_match_vram`): the offload run's freed
     // K/V grows its expert budget, and moving experts between GPU and CPU alone changes the logits.
     let _mb = common::EnvVar::set(&_gpu, "STRATA_EXPERT_MB", "1024");
-    let Some(p) = common::qwen4_path() else { return };
+    let Some(p) = common::qwen4_path() else { eprintln!("SKIP: qwen4exp_qsa_offload_matches_vram: Qwen4 file missing"); return };
     let g = Gguf::open(&p).unwrap();
     let mut m = Model::load(&g).unwrap();
     m.cfg.idx_top_k = 8; // sparse from the ninth position, so a short prompt crosses the threshold
@@ -1069,6 +1070,47 @@ fn qwen4exp_qsa_offload_matches_vram() {
     }
 }
 
+/// The smallest block cache the `Cache::new` ensure accepts: with `idx_top_k` 8, `top = idx_top_k / QSA_POOL = 2`
+/// and `kv_vram_tokens` 16 gives `16 / QSA_POOL = 4 = top + 2` slots, exactly `slots > top + 1`. A gather pins at
+/// most `top + 1` selected blocks, so one slot always stays free or evictable and no fault can occur: over a prompt
+/// past the sparse threshold plus a few greedy decode steps, the logits must equal the in-VRAM ones and the fault
+/// counter stays at zero.
+#[test]
+fn qwen4exp_qsa_offload_cache_boundary_matches_vram() {
+    let _gpu = common::gpu_lock();
+    // One expert placement for every run (see `qwen4exp_qsa_offload_slots_match_vram`): the offload run's freed
+    // K/V grows its expert budget, and moving experts between GPU and CPU alone changes the logits.
+    let _mb = common::EnvVar::set(&_gpu, "STRATA_EXPERT_MB", "1024");
+    let Some(p) = common::qwen4_path() else { eprintln!("SKIP: qwen4exp_qsa_offload_cache_boundary_matches_vram: Qwen4 file missing"); return };
+    let g = Gguf::open(&p).unwrap();
+    let mut m = Model::load(&g).unwrap();
+    m.cfg.idx_top_k = 8; // top = 8 / QSA_POOL = 2; sparse from the ninth position, so the prompt crosses the threshold
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let ids = tok.encode("The quick brown fox jumps over the lazy dog. Once upon a time, in a small village").unwrap();
+    let run = |gpu: &dyn rusting_strata::backend::Backend, opts: LoadOpts| -> (Vec<Vec<f32>>, usize) {
+        // Sequential loads share this backend; its recorded graphs refer to the previous model's buffers. The
+        // engine opens a fresh backend per model, so clear them here too.
+        gpu.graph_clear().unwrap();
+        let mut gm = GpuModel::load_opts(&m, gpu.share().unwrap(), 256, 64, 512 << 20, 0, opts).unwrap();
+        gm.adapt_every = 0; // fixed placement: adaptation would move experts as the cache frees VRAM
+        let mut logits: Vec<Vec<f32>> = ids.iter().map(|&t| gm.step(t).unwrap()).collect();
+        // A few greedy decode steps past the prompt, still in the selecting regime.
+        for _ in 0..4 {
+            let t = ops::argmax(logits.last().unwrap()) as u32;
+            logits.push(gm.step(t).unwrap());
+        }
+        (logits, gm.kv_cache_faults().unwrap())
+    };
+    for (bk, gpu) in common::backends() {
+        if !gpu.host_kv() { eprintln!("SKIP: {bk} has no host KV memory"); continue; }
+        eprintln!("backend {bk}");
+        let (want, _) = run(gpu.as_ref(), LoadOpts::default());
+        // 16 tokens / QSA_POOL = 4 slots = top + 2: the smallest size the Cache::new ensure accepts.
+        let (got, faults) = run(gpu.as_ref(), LoadOpts { kv_offload: true, kv_cache: true, kv_vram_tokens: 16, ..Default::default() });
+        assert_eq!(want, got, "{bk}: boundary-size cache logits must equal the in-VRAM ones");
+        assert_eq!(faults, 0, "{bk}: the boundary cache could not place a selected block");
+    }
+}
 
 /// Parking and unparking a QSA conversation whose K/V is in host RAM (`--cache-ram`): the reused prefix must give
 /// exactly the fresh prefill's logits, and the block cache is cleared on unpark.
@@ -1077,7 +1119,7 @@ fn qwen4exp_qsa_offload_park_matches_fresh() {
     let _gpu = common::gpu_lock();
     // One expert placement for every run (see `qwen4exp_qsa_offload_slots_match_vram`).
     let _mb = common::EnvVar::set(&_gpu, "STRATA_EXPERT_MB", "1024");
-    let Some(p) = common::qwen4_path() else { return };
+    let Some(p) = common::qwen4_path() else { eprintln!("SKIP: qwen4exp_qsa_offload_park_matches_fresh: Qwen4 file missing"); return };
     let g = Gguf::open(&p).unwrap();
     let mut m = Model::load(&g).unwrap();
     m.cfg.idx_top_k = 8;
@@ -1114,34 +1156,40 @@ fn qwen4exp_qsa_offload_park_matches_fresh() {
 }
 
 /// The multi-row verify path (loaded with its MTP head): it reads the host K/V directly and invalidates the blocks it
-/// wrote, so offload and cache logits must equal the in-VRAM ones.
+/// wrote, so offload and cache logits must equal the in-VRAM ones. A greedy step after the verify checks the state the
+/// invalidation leaves behind, not only the verify rows.
 #[test]
 fn qwen4exp_qsa_offload_verify_matches_vram() {
     let _gpu = common::gpu_lock();
     // One expert placement for every run (see `qwen4exp_qsa_offload_slots_match_vram`).
     let _mb = common::EnvVar::set(&_gpu, "STRATA_EXPERT_MB", "1024");
-    let Some(p) = common::qwen4_path() else { return };
+    let Some(p) = common::qwen4_path() else { eprintln!("SKIP: qwen4exp_qsa_offload_verify_matches_vram: Qwen4 file missing"); return };
     let g = Gguf::open(&p).unwrap();
     let mut m = Model::load(&g).unwrap();
     m.cfg.idx_top_k = 8;
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let ids = tok.encode("The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. \
         Once upon a time, in a small village").unwrap();
-    let run = |gpu: &dyn rusting_strata::backend::Backend, opts: LoadOpts| -> Vec<Vec<f32>> {
+    let run = |gpu: &dyn rusting_strata::backend::Backend, opts: LoadOpts| -> (Vec<Vec<f32>>, Vec<f32>) {
         gpu.graph_clear().unwrap();
         let mut gm = GpuModel::load_opts(&m, gpu.share().unwrap(), 256, 64, 512 << 20, 1, opts).unwrap();
         gm.reset().unwrap();
         let n = ids.len().min(gm.tmax());
-        gm.verify(&ids[..n]).unwrap()
+        let rows = gm.verify(&ids[..n]).unwrap();
+        // Decode one token after the verify: the step reads the host K/V the verify wrote and invalidated.
+        let next = ops::argmax(rows.last().unwrap()) as u32;
+        (rows, gm.step(next).unwrap())
     };
     for (bk, gpu) in common::backends() {
         if !gpu.host_kv() { eprintln!("SKIP: {bk} has no host KV memory"); continue; }
         eprintln!("backend {bk}");
-        let want = run(gpu.as_ref(), LoadOpts::default());
-        let ram = run(gpu.as_ref(), LoadOpts { kv_offload: true, ..Default::default() });
+        let (want, want_next) = run(gpu.as_ref(), LoadOpts::default());
+        let (ram, ram_next) = run(gpu.as_ref(), LoadOpts { kv_offload: true, ..Default::default() });
         assert_eq!(want, ram, "{bk}: offloaded verify must equal the in-VRAM one");
-        let cached = run(gpu.as_ref(), LoadOpts { kv_offload: true, kv_cache: true, ..Default::default() });
+        assert_eq!(want_next, ram_next, "{bk}: the step after the offloaded verify must equal the in-VRAM one");
+        let (cached, cached_next) = run(gpu.as_ref(), LoadOpts { kv_offload: true, kv_cache: true, ..Default::default() });
         assert_eq!(want, cached, "{bk}: cached verify must equal the in-VRAM one");
+        assert_eq!(want_next, cached_next, "{bk}: the step after the cached verify must equal the in-VRAM one");
     }
 }
 
@@ -1155,7 +1203,7 @@ fn qwen4exp_qsa_offload_slots_match_vram() {
     // two placements differ by 1.4 of the logit range), and the exact comparison below is about where the K/V lives,
     // not which experts computed it. Fixed, so the placement cannot drift with the VRAM the offload frees.
     let _mb = common::EnvVar::set(&_gpu, "STRATA_EXPERT_MB", "1024");
-    let Some(p) = common::qwen4_path() else { return };
+    let Some(p) = common::qwen4_path() else { eprintln!("SKIP: qwen4exp_qsa_offload_slots_match_vram: Qwen4 file missing"); return };
     let g = Gguf::open(&p).unwrap();
     let mut m = Model::load(&g).unwrap();
     m.cfg.idx_top_k = 8;
@@ -1987,4 +2035,31 @@ fn cvec_step_rows_opposite_slots_and_swap() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Ignored diagnostic with STRATA_HIP_VERIFY_ROWS=8: eight rows match two four-row verifies bit for bit, then profile
+/// repeated eight-token main verifies without the draft head.
+#[test]
+#[ignore]
+fn qwen4exp_verify8_profile() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::qwen4_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let ids = tok.encode("The quick brown fox jumps over the lazy dog. Once upon a time, in a small village").unwrap();
+    for (bk, gpu) in common::backends() {
+        if bk != "hip" { continue }
+        let mut gm = GpuModel::load(&m, gpu, 256, 0, 512 << 20, 0).unwrap();
+        gm.adapt_every = 0;
+        gm.prefill(&ids).unwrap();
+        gm.save_state().unwrap();
+        let wide = gm.verify(&ids[..8]).unwrap();
+        gm.restore_state().unwrap();
+        let mut split = gm.verify(&ids[..4]).unwrap();
+        split.extend(gm.verify(&ids[4..8]).unwrap());
+        assert_eq!(wide, split, "{bk}: eight rows must match two four-row verifies");
+        gm.restore_state().unwrap();
+        for _ in 0..8 { gm.verify(&ids[..8]).unwrap(); }
+    }
 }

@@ -324,6 +324,12 @@ impl CpuWorker {
     pub fn routing(&self, il: usize) -> Vec<(i32, f32, i32)> {
         let b = il * self.layout.stride;
         let rd = |o: usize| unsafe { (self.host as *const u32).add(b + o).read_volatile() };
+        // Read only a request the GPU has published for this seq: the route kernel raises REQ (word 0)
+        // after the routing words with a system fence on a miss, or SKIP (word 2) instead when no expert
+        // missed. A mismatch means the mailbox still holds an older request: its NTOK would size this
+        // read wrong and the ids would be garbage (that panicked `ExpertCache::record`). Skipping the
+        // statistics of one layer-step is harmless; the placement counters simply miss a sample.
+        if rd(REQ) != self.seq && rd(SKIP) != self.seq { return Vec::new(); }
         let k = self.layout.k * (rd(NTOK) as usize).clamp(1, TMAX);
         // One bulk read: on Vulkan the mailbox is BAR memory, where each host read is a slow uncached access.
         let mut v = vec![0u32; (3 * k).next_multiple_of(4)];

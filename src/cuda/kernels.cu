@@ -1015,7 +1015,7 @@ template <> struct QS<22> : QI<22> {
 // values are one table entry per two nibbles instead of the six `v_perm`s iq4nl_lut needs; the HIP GEMV is
 // instruction-bound here (Vulkan runs this type ~2x faster than the register path). CUDA keeps the register LUT
 // until it is measured there.
-#if STRATA_HIP
+#if STRATA_HIP && STRATA_HIP_IQ4_LUT
 __shared__ u32 s_iq4nl[256];
 template <> struct QS<23> : QI<23> {
     static constexpr bool SH = true;
@@ -1237,7 +1237,7 @@ __device__ __forceinline__ void gemv_rows_q(const u8* __restrict__ w, size_t row
     }
 }
 
-// gemv_row_q for nt <= 4 inputs: x t is qs + t * cols with scales xd + t * cols / 32; y t is y + t * ys.
+// gemv_row_q for up to 8 inputs: x t is qs + t * cols with scales xd + t * cols / 32; y t is y + t * ys.
 template <int T, int SBB, bool P, int NT>
 __device__ __forceinline__ void gemv_row_qn(const u8* __restrict__ w, const signed char* qs, const float* xd, float* y, int ys,
                                             int row, int cols, float sc = 1.0f, float hsc = 0.0f) {
@@ -1256,10 +1256,16 @@ __device__ __forceinline__ void gemv_row_qn(const u8* __restrict__ w, const sign
     };
 #if !STRATA_HIP && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
 #pragma unroll 2
-#else
-#pragma unroll 4
-#endif
     for (int s = 0; s < cols >> 8; s++) sb(s);
+#else
+    if constexpr (NT >= 5) {
+#pragma unroll 1
+        for (int s = 0; s < cols >> 8; s++) sb(s);
+    } else {
+#pragma unroll 4
+        for (int s = 0; s < cols >> 8; s++) sb(s);
+    }
+#endif
     if (P && (cols & 255) > lane * 8) sb(cols >> 8);
 #pragma unroll
     for (int t = 0; t < NT; t++) {
@@ -1313,15 +1319,21 @@ __device__ __forceinline__ void gemv_rows_qn(const u8* __restrict__ w, size_t ro
 }
 // In gemvn_*: the rows of this warp that fill groups of 4, then of 2, advancing r0 past them; the row-by-row loop
 // after it takes what is left. Types whose loads do not split (QR<T>::SPLIT) keep the row-by-row loop, as in gemv_*,
-// and so does an nt outside 2 to 4, which that loop runs as one input.
+// and so does an nt outside 2 to 8, which that loop runs as one input. Wide inputs use pairs only: four rows by
+// eight inputs keeps too many accumulators and quantized inputs live at once on gfx1100.
 #define GEMVN_ROWS_(T, SBB, P, NT) {                                                                            \
             for (; r0 + 3 * nw < r1; r0 += 4 * nw) gemv_rows_qn<T, SBB, P, 4, NT>(w + r0 * rb, rb, nw, xs, xd, y, ys, r0, cols, sc, GEMV_ACT); \
+            for (; r0 + nw < r1; r0 += 2 * nw) gemv_rows_qn<T, SBB, P, 2, NT>(w + r0 * rb, rb, nw, xs, xd, y, ys, r0, cols, sc, GEMV_ACT); \
+        }
+#define GEMVN_ROWS_WIDE_(T, SBB, P, NT) {                                                                       \
             for (; r0 + nw < r1; r0 += 2 * nw) gemv_rows_qn<T, SBB, P, 2, NT>(w + r0 * rb, rb, nw, xs, xd, y, ys, r0, cols, sc, GEMV_ACT); \
         }
 #define GEMVN_ROWS(T, SBB, P)                                                                                   \
         if constexpr (QR<T>::SPLIT && T != 39) {  /* MXFP4: see split_rows; gemvn has no rows that short */         \
             size_t rb = ROWB(cols, SBB);                                                                        \
             if (nt == 2) GEMVN_ROWS_(T, SBB, P, 2) else if (nt == 3) GEMVN_ROWS_(T, SBB, P, 3) else if (nt == 4) GEMVN_ROWS_(T, SBB, P, 4) \
+            else if (nt == 5) GEMVN_ROWS_WIDE_(T, SBB, P, 5) else if (nt == 6) GEMVN_ROWS_WIDE_(T, SBB, P, 6) \
+            else if (nt == 7) GEMVN_ROWS_WIDE_(T, SBB, P, 7) else if (nt == 8) GEMVN_ROWS_WIDE_(T, SBB, P, 8) \
         }
 #else
 #define GEMVN_ROWS(T, SBB, P)
@@ -1501,7 +1513,7 @@ FTYPES(DEF_FGEMV)
     }
 ITYPES(DEF_IGEMV)
 
-// gemvn: y[t] = W x[t] for t < nt <= 4 (x t at x + t * xs, y t at y + t * ys); each weight block is read once.
+// gemvn: y[t] = W x[t] for t < nt <= 8 (x t at x + t * xs, y t at y + t * ys); each weight block is read once.
 // A given xq has its scales xdo bytes after it (a 4-row part of a larger quantized batch keeps that batch's layout).
 // grid.z = 2 also runs a second matrix of rows2 <= rows rows at byte offset w2 into output at byte offset y2, whose
 // token stride is rows2 (gemv and float types too).
@@ -1555,6 +1567,10 @@ ITYPES(DEF_IGEMV)
                 if (nt == 2) gemv_row_qn<T, SBB, P, 2>(wr, xs, xd, y, ys, row, cols, sc, GEMV_ACT);             \
                 else if (nt == 3) gemv_row_qn<T, SBB, P, 3>(wr, xs, xd, y, ys, row, cols, sc, GEMV_ACT);        \
                 else if (nt == 4) gemv_row_qn<T, SBB, P, 4>(wr, xs, xd, y, ys, row, cols, sc, GEMV_ACT);        \
+                else if (nt == 5) gemv_row_qn<T, SBB, P, 5>(wr, xs, xd, y, ys, row, cols, sc, GEMV_ACT);        \
+                else if (nt == 6) gemv_row_qn<T, SBB, P, 6>(wr, xs, xd, y, ys, row, cols, sc, GEMV_ACT);        \
+                else if (nt == 7) gemv_row_qn<T, SBB, P, 7>(wr, xs, xd, y, ys, row, cols, sc, GEMV_ACT);        \
+                else if (nt == 8) gemv_row_qn<T, SBB, P, 8>(wr, xs, xd, y, ys, row, cols, sc, GEMV_ACT);        \
                 else gemv_row_qn<T, SBB, P, 1>(wr, xs, xd, y, ys, row, cols, sc, GEMV_ACT);                     \
             }                                                                                                   \
         };                                                                                                      \
