@@ -1267,6 +1267,52 @@ fn gib_label(bytes: u64) -> String {
     }
 }
 
+/// Issue #12: the Monitor's Process memory card value and subtitle. Once the
+/// engine reports the host RAM cap (`ram_cap`, populated with a model
+/// loaded) the card reads "used / cap"; before that, or when the cap is
+/// undetectable, it stays plain RSS. A zero cap reads as absent, as in
+/// `fit_limit`. Pure, unit-tested.
+fn rss_card(rss: u64, ram_cap: Option<u64>) -> (String, String) {
+    match ram_cap.filter(|&c| c > 0) {
+        Some(cap) => (
+            format!("{} / {}", gib_label(rss), gib_label(cap)),
+            "RSS / host RAM cap".to_string(),
+        ),
+        None => (gib_label(rss), "engine RSS".to_string()),
+    }
+}
+
+/// Issue #12: the KV block-cache card value and subtitle — "hits / misses"
+/// with the hit-rate percentage. With no lookups yet (hits + misses == 0)
+/// the rate is undefined, so the subtitle says so instead of dividing by
+/// zero. Pure, unit-tested.
+fn kv_cache_card(hits: u64, misses: u64) -> (String, String) {
+    let lookups = hits as f64 + misses as f64;
+    let sub = if lookups <= 0.0 {
+        "no lookups yet".to_string()
+    } else {
+        format!("{:.0}% hit rate", hits as f64 * 100.0 / lookups)
+    };
+    (format!("{hits} / {misses}"), sub)
+}
+
+/// Issue #12: the Busy replies card value and subtitle — replies being
+/// generated and their tokens so far. Always rendered; both read 0 while
+/// the engine is idle. Pure, unit-tested.
+fn busy_card(busy: u64, live_tokens: u64) -> (String, String) {
+    (busy.to_string(), format!("{live_tokens} live tokens"))
+}
+
+/// Issue #12: the Prompt progress card value and subtitle while a prompt
+/// prefills (state "reading"): tokens the model has processed / the
+/// prompt's total tokens. Pure, unit-tested.
+fn prompt_progress_card(read: u64, total: u64) -> (String, String) {
+    (
+        format!("{read} / {total}"),
+        "prompt tokens read / total".to_string(),
+    )
+}
+
 /// One slot's structured reading for the Monitor slots card (issue #14),
 /// parsed from a `GET /slots` record (`SlotSnapshot` in `src/serve.rs`).
 #[derive(Debug, Clone, PartialEq)]
@@ -5307,10 +5353,13 @@ impl Root {
             }
             if let Some(sys) = s.get("system") {
                 if let Some(rss) = sys["rss"].as_u64() {
+                    // Issue #12: "used / cap" once the engine reports the
+                    // host RAM cap, plain RSS before a model loads.
+                    let (value, sub) = rss_card(rss, s["ram_cap"].as_u64());
                     metrics.push((
                         "Process memory".into(),
-                        gi(&serde_json::json!(rss)),
-                        "engine RSS".into(),
+                        value,
+                        sub,
                         Some(Metric::Rss),
                     ));
                 }
@@ -5349,6 +5398,25 @@ impl Root {
                     Some(Metric::PrefillTokS),
                 ));
             }
+            // Issue #12: prompt progress (read / total tokens) while a
+            // prompt prefills, next to the live prefill rate. Hidden in
+            // every other state.
+            if s["state"].as_str() == Some("reading") {
+                let (value, sub) = prompt_progress_card(
+                    s["live_prompt_read"].as_u64().unwrap_or(0),
+                    s["live_prompt"].as_u64().unwrap_or(0),
+                );
+                metrics.push(("Prompt progress".into(), value, sub, None));
+            }
+            // Issue #12: busy replies and their live tokens. Always rendered
+            // — both read 0 while the engine is idle. No history tag: these
+            // are event-driven counters that sit at 0 between requests, so a
+            // sparkline would be flat noise rather than a trend.
+            let (value, sub) = busy_card(
+                s["busy"].as_u64().unwrap_or(0),
+                s["live_tokens"].as_u64().unwrap_or(0),
+            );
+            metrics.push(("Busy replies".into(), value, sub, None));
             if let Some(kv) = s["kv_host_bytes"].as_u64() {
                 metrics.push((
                     "KV in host RAM".into(),
@@ -5356,6 +5424,16 @@ impl Root {
                     "offloaded cache".into(),
                     None,
                 ));
+            }
+            // Issue #12: block-cache hits/misses with the hit rate, next to
+            // the KV-host-bytes card. Hidden while kv_cache is null (offload
+            // off or the cache has not run yet).
+            if let Some(kv) = s["kv_cache"].as_array() {
+                let (value, sub) = kv_cache_card(
+                    kv.first().and_then(|v| v.as_u64()).unwrap_or(0),
+                    kv.get(1).and_then(|v| v.as_u64()).unwrap_or(0),
+                );
+                metrics.push(("KV block cache".into(), value, sub, None));
             }
             if let Some(e) = s["experts"].as_array() {
                 metrics.push((
@@ -6850,6 +6928,97 @@ mod tests {
         assert_eq!(
             fit_limit(&serde_json::json!({"vram": "n/a", "ram_cap": 16 * gib})),
             Some(("host RAM cap", 16 * gib))
+        );
+    }
+
+    // ----- issue #12: Monitor cards for the exposed-but-unused counters -----
+
+    #[test]
+    fn rss_card_shows_used_over_cap_when_a_cap_is_reported() {
+        let gib = 1024u64 * 1024 * 1024;
+        assert_eq!(
+            rss_card(3 * gib, Some(16 * gib)),
+            (
+                "3.0 GiB / 16.0 GiB".to_string(),
+                "RSS / host RAM cap".to_string()
+            )
+        );
+        // Sub-GiB values keep the MiB formatting on both sides.
+        assert_eq!(
+            rss_card(512 * 1024 * 1024, Some(2 * gib)),
+            (
+                "512 MiB / 2.0 GiB".to_string(),
+                "RSS / host RAM cap".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn rss_card_falls_back_to_plain_rss_without_a_cap() {
+        // No model loaded (verified by curl): ram_cap is null.
+        assert_eq!(
+            rss_card(512 * 1024 * 1024, None),
+            ("512 MiB".to_string(), "engine RSS".to_string())
+        );
+        // A zero cap reads as absent, as in fit_limit.
+        assert_eq!(
+            rss_card(512 * 1024 * 1024, Some(0)),
+            ("512 MiB".to_string(), "engine RSS".to_string())
+        );
+    }
+
+    #[test]
+    fn kv_cache_card_computes_the_hit_rate() {
+        assert_eq!(
+            kv_cache_card(75, 25),
+            ("75 / 25".to_string(), "75% hit rate".to_string())
+        );
+        assert_eq!(
+            kv_cache_card(1, 2),
+            ("1 / 2".to_string(), "33% hit rate".to_string())
+        );
+        assert_eq!(
+            kv_cache_card(0, 10),
+            ("0 / 10".to_string(), "0% hit rate".to_string())
+        );
+    }
+
+    #[test]
+    fn kv_cache_card_guards_zero_lookups() {
+        // Hits + misses == 0: the rate is undefined, no divide-by-zero.
+        assert_eq!(
+            kv_cache_card(0, 0),
+            ("0 / 0".to_string(), "no lookups yet".to_string())
+        );
+    }
+
+    #[test]
+    fn busy_card_reads_zero_while_idle() {
+        assert_eq!(
+            busy_card(0, 0),
+            ("0".to_string(), "0 live tokens".to_string())
+        );
+        assert_eq!(
+            busy_card(2, 137),
+            ("2".to_string(), "137 live tokens".to_string())
+        );
+    }
+
+    #[test]
+    fn prompt_progress_card_formats_read_over_total() {
+        assert_eq!(
+            prompt_progress_card(128, 512),
+            (
+                "128 / 512".to_string(),
+                "prompt tokens read / total".to_string()
+            )
+        );
+        assert_eq!(
+            prompt_progress_card(0, 512),
+            (
+                "0 / 512".to_string(),
+                "prompt tokens read / total".to_string()
+            )
         );
     }
 
