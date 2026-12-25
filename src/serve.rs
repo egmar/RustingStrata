@@ -1361,11 +1361,20 @@ pub struct Stats {
     pub live_prompt: usize,
     pub live_prompt_read: usize,
     pub live_prefill_tok_s: f64,
+    /// Reply tokens decoded per second since the decode phase began (the first token after the prefill), measured
+    /// from `live_tokens` on each stats read (see `refresh_live`); 0.0 while idle or prefilling. Under `--parallel`
+    /// `live_tokens` is server-wide, so the rate counts every token decoded since this request's decode began.
+    pub live_decode_tok_s: f64,
     /// The engine's processed-token counter when the current prefill started (see `refresh_live`).
     #[serde(skip)]
     pub prefill_base: usize,
     #[serde(skip)]
     pub prefill_started: Option<std::time::Instant>,
+    /// `live_tokens` when the current decode phase started, and when it did (see `refresh_live`).
+    #[serde(skip)]
+    pub decode_base: usize,
+    #[serde(skip)]
+    pub decode_started: Option<std::time::Instant>,
     pub requests: u64,
     pub prompt_tokens: u64,
     pub cached_tokens: u64,
@@ -1581,8 +1590,8 @@ impl Default for Stats {
             device: String::new(), ctx: 0, ctx_train: None, slots: 0, own: false, efforts: Vec::new(),
             vram: None, ram_cap: None, experts: None, drafts: None, draft_kind: None, kv_host_bytes: None, kv_cache: None,
             busy: 0, live_tokens: 0, slot_list: Vec::new(),
-            state: "idle", live_prompt: 0, live_prompt_read: 0, live_prefill_tok_s: 0.0,
-            prefill_base: 0, prefill_started: None,
+            state: "idle", live_prompt: 0, live_prompt_read: 0, live_prefill_tok_s: 0.0, live_decode_tok_s: 0.0,
+            prefill_base: 0, prefill_started: None, decode_base: 0, decode_started: None,
             requests: 0, prompt_tokens: 0, cached_tokens: 0, completion_tokens: 0, recent: Default::default(),
         }
     }
@@ -1591,11 +1600,15 @@ impl Default for Stats {
 impl Stats {
     /// A request starts prefilling `prompt` tokens: `reading` from now, with the engine's processed-token counter
     /// (which only counts chunks that reach the model, so prefix-cache hits are already excluded) as the origin.
+    /// The live decode rate resets too: a prefilling request is not decoding.
     pub fn start_prefill(&mut self, prompt: usize) {
         self.state = "reading";
         self.live_prompt = prompt;
         self.live_prompt_read = 0;
         self.live_prefill_tok_s = 0.0;
+        self.live_decode_tok_s = 0.0;
+        self.decode_base = 0;
+        self.decode_started = None;
         self.prefill_base = crate::term::prefilled_count();
         self.prefill_started = Some(std::time::Instant::now());
     }
@@ -1606,6 +1619,11 @@ impl Stats {
         self.live_prompt_read = processed.min(self.live_prompt);
         self.live_prefill_tok_s = if secs > 0.0 { processed as f64 / secs } else { 0.0 };
         self.prefill_started = None;
+        // The decode phase begins with the first token after the prefill: time from now and count `live_tokens`
+        // from here (see `refresh_live`). A request aborted in its prefill never gets here, so it counts no decode.
+        self.decode_base = self.live_tokens;
+        self.decode_started = Some(std::time::Instant::now());
+        self.live_decode_tok_s = 0.0;
     }
 
     /// The request loop calls this when a request ends: `busy` reaching zero leaves the server idle and clears the
@@ -1618,13 +1636,24 @@ impl Stats {
         self.live_prompt = 0;
         self.live_prompt_read = 0;
         self.live_prefill_tok_s = 0.0;
+        self.live_decode_tok_s = 0.0;
         self.prefill_started = None;
+        self.decode_base = 0;
+        self.decode_started = None;
     }
 
-    /// Advance the live read count and mean prefill rate from the engine's processed-token counter, for a reader
-    /// (`GET /api/stats`) while a prompt prefills. The request loop itself blocks in that call, so this is where the
-    /// progress the engine already reports (`term::prefilled`) becomes visible.
+    /// Advance the live rates for a reader (`GET /api/stats`): the read count and mean prefill rate from the
+    /// engine's processed-token counter while a prompt prefills — the request loop itself blocks in that call, so
+    /// this is where the progress the engine already reports (`term::prefilled`) becomes visible — and, while a
+    /// reply decodes, the mean decode rate from `live_tokens` over the time since the decode phase began.
     pub fn refresh_live(&mut self) {
+        if self.state == "generating" {
+            let Some(started) = self.decode_started else { return };
+            let decoded = self.live_tokens.saturating_sub(self.decode_base);
+            let secs = started.elapsed().as_secs_f64();
+            self.live_decode_tok_s = if secs > 0.0 { decoded as f64 / secs } else { 0.0 };
+            return;
+        }
         let Some(started) = self.prefill_started else { return };
         if self.state != "reading" { return }
         let read = crate::term::prefilled_count().saturating_sub(self.prefill_base).min(self.live_prompt);
@@ -1692,6 +1721,9 @@ impl Stats {
             let name = name.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
             s += &format!("# HELP strata_model_info The loaded model by its public name.\n# TYPE strata_model_info gauge\nstrata_model_info{{model=\"{name}\"}} 1\n");
         }
+        // The live decode rate is a float and `m` takes u64, so this gauge is written out directly, after `m`'s
+        // last use. It is always present (0 while idle), so a scraper can read it unconditionally.
+        s += &format!("# HELP strata_live_decode_tok_s Reply tokens decoded per second since the decode phase began; 0 while idle.\n# TYPE strata_live_decode_tok_s gauge\nstrata_live_decode_tok_s {}\n", self.live_decode_tok_s);
         s
     }
 
@@ -2191,7 +2223,64 @@ mod stats_tests {
         assert_eq!(v["live_prompt"], 2048);
         assert_eq!(v["live_prompt_read"], 0);
         assert_eq!(v["live_prefill_tok_s"], 0.0);
+        assert_eq!(v["live_decode_tok_s"], 0.0);
         assert_eq!(v["draft_kind"], "mtp");
+    }
+
+    /// The live decode rate follows the decode phase: 0.0 while idle or prefilling, then the tokens decoded since
+    /// the first token after the prefill over the time since it began, and back to 0.0 when the request ends or
+    /// the model unloads. The phase bookkeeping (`decode_base`, `decode_started`) stays out of the JSON.
+    #[test]
+    fn live_decode_rate_follows_the_decode_phase() {
+        let mut s = Stats::default();
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["live_decode_tok_s"], 0.0, "the field is present while idle");
+        // A request starts: the loop zeroes `live_tokens` (busy 0 -> 1) and the prefill begins.
+        s.start_prefill(1500);
+        s.refresh_live();
+        assert_eq!((s.state, s.live_decode_tok_s), ("reading", 0.0));
+        // The decode phase begins with the first token after the prefill; tokens already counted (a concurrent
+        // request under `--parallel`) are the base, not part of this phase's rate.
+        s.live_tokens = 100;
+        s.finish_prefill(1200, 2.0);
+        assert_eq!((s.state, s.live_decode_tok_s), ("generating", 0.0));
+        assert!(s.decode_started.is_some() && s.decode_base == 100);
+        // The rate is the tokens decoded since the phase began over the time since it began; the start is pinned
+        // 5s back so the expected rate is exact up to scheduling skew.
+        s.decode_started = Some(std::time::Instant::now() - std::time::Duration::from_secs(5));
+        s.live_tokens = 125;
+        s.refresh_live();
+        assert!((s.live_decode_tok_s - 5.0).abs() < 1.0, "{} tok/s", s.live_decode_tok_s);
+        let v = serde_json::to_value(&s).unwrap();
+        assert!(v["live_decode_tok_s"].as_f64().unwrap() > 0.0);
+        assert!(v.get("decode_base").is_none() && v.get("decode_started").is_none());
+        // A new request prefilling clears the previous decode phase.
+        s.live_tokens = 0;
+        s.start_prefill(800);
+        assert_eq!((s.state, s.live_decode_tok_s), ("reading", 0.0));
+        assert!(s.decode_started.is_none() && s.decode_base == 0);
+        // Ending the request (busy reaching zero) resets the rate.
+        s.finish_prefill(800, 1.0);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        s.live_tokens = 10;
+        s.refresh_live();
+        assert!(s.live_decode_tok_s > 0.0);
+        s.busy = 0;
+        s.finish_request();
+        assert_eq!((s.state, s.live_decode_tok_s), ("idle", 0.0));
+        assert!(s.decode_started.is_none() && s.decode_base == 0);
+        // Unload rebuilds the stats from defaults, decode fields included.
+        s.start_prefill(800);
+        s.finish_prefill(800, 1.0);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        s.live_tokens = 10;
+        s.refresh_live();
+        assert!(s.live_decode_tok_s > 0.0);
+        s.unload(None);
+        assert_eq!((s.state, s.live_decode_tok_s), ("idle", 0.0));
+        assert!(s.decode_started.is_none() && s.decode_base == 0);
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["live_decode_tok_s"], 0.0, "the field is present after an unload");
     }
 
     /// A model becoming "loading" shows as `state: "loading"`, and unloading it returns to idle.

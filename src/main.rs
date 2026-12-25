@@ -4030,7 +4030,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     if let Ok(r) = &q && r.method == "GET" && matches!(r.path.as_str(), "/api/stats" | "/api/usage" | "/metrics") && let k = k.read().unwrap().clone()
                         && (k.any() || serve::host_ok(&r.host, &a, &allowed)) && k.who(&r.auth).is_some_and(|w| w.admin) {
                         if r.path == "/metrics" {
-                            let b = st.lock().unwrap().prometheus(oc.load(Relaxed) - 1, t0.elapsed().as_secs());
+                            // Refresh the live rates first, as the /api/stats reader below does, so the gauges are current on each scrape.
+                            let mut g = st.lock().unwrap();
+                            g.refresh_live();
+                            let b = g.prometheus(oc.load(Relaxed) - 1, t0.elapsed().as_secs());
+                            drop(g);
                             let _ = write!(&c, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&c));
                             oc.fetch_sub(1, Relaxed);
                             return;

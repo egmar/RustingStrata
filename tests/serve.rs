@@ -957,6 +957,23 @@ fn stats_keep_totals_across_loads() {
 }
 
 #[test]
+fn prometheus_exposes_the_live_decode_rate() {
+    use rusting_strata::serve::Stats;
+    let rate = |p: &str| p.lines().find_map(|l| l.strip_prefix("strata_live_decode_tok_s ")).map(|v| v.parse::<f64>().unwrap());
+    let mut s = Stats::default();
+    let p = s.prometheus(0, 1);
+    assert!(p.contains("# TYPE strata_live_decode_tok_s gauge\n"), "{p}");
+    assert_eq!(rate(&p), Some(0.0), "the gauge is present and 0 while idle: {p}");
+    s.start_prefill(100);
+    s.finish_prefill(100, 1.0);
+    s.decode_started = Some(std::time::Instant::now() - std::time::Duration::from_secs(4));
+    s.live_tokens = 80;
+    s.refresh_live();
+    let p = s.prometheus(0, 1);
+    assert!((rate(&p).unwrap() - 20.0).abs() < 4.0, "{p}");
+}
+
+#[test]
 fn prometheus_identifies_only_the_loaded_model() {
     use rusting_strata::serve::Stats;
     let mut s = Stats::default();
