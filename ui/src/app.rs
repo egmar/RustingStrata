@@ -98,6 +98,12 @@ pub enum Msg {
     /// conversation through the last user message, dropping the failed
     /// partial. Carries the failed message's index.
     Retry(usize),
+    /// Issue #65: Regenerate button on the last assistant reply — removes
+    /// that reply and re-sends the history through the last user message
+    /// via the existing send path. Linear store, NO branching (epic open
+    /// question 6): the old reply is REPLACED, not kept as an alternative
+    /// branch. Carries the replaced message's index.
+    Regenerate(usize),
     Poll,
     /// Poll results carry the poll epoch (bumped on every engine restart) so
     /// in-flight answers from a previous engine are dropped (issue #15).
@@ -162,6 +168,12 @@ pub enum Msg {
     /// travels inside the message so the side effect stays in `update`, out
     /// of the pure render path.
     CopyCode(String),
+    /// Issue #65: Copy button in a message's action row; writes the
+    /// message's copy text ([`copy_text_for`]) to the Windows clipboard
+    /// through the same #58 clipboard path. Carries the message index; the
+    /// text is read at click time in `update`, so a streamed partial copies
+    /// exactly what is on screen at that moment.
+    CopyMessage(usize),
     /// Issue #59: click on a message's Thoughts header; toggles that
     /// message's section and pins the new state. Carries the message index.
     ToggleThoughts(usize),
@@ -415,6 +427,7 @@ fn describe(m: &Msg) -> String {
         Msg::Send => "send".into(),
         Msg::Stop => "stop".into(),
         Msg::Retry(i) => format!("retry {i}"),
+        Msg::Regenerate(i) => format!("regenerate {i}"),
         Msg::Poll => "poll".into(),
         Msg::Stats(_, Ok(_)) => "stats ok".into(),
         Msg::Stats(_, Err(e)) => format!("stats err {e}"),
@@ -461,6 +474,7 @@ fn describe(m: &Msg) -> String {
         Msg::OpenInBrowser => "open-in-browser".into(),
         // The copied text is deliberately not logged.
         Msg::CopyCode(_) => "copy-code".into(),
+        Msg::CopyMessage(i) => format!("copy-message {i}"),
         Msg::ToggleThoughts(i) => format!("toggle-thoughts {i}"),
         Msg::Preset(i) => format!("preset {i:?}"),
     }
@@ -746,6 +760,80 @@ fn retry_offered(
         && index + 1 == message_count
         && m.role == "assistant"
         && m.status == ReplyStatus::Incomplete
+}
+
+/// Issue #65: the text the Copy action puts on the clipboard. DECISION
+/// (documented for QA's byte-exact verification): the RAW message content —
+/// for a user message the text exactly as typed; for an assistant message
+/// the reply's raw markdown source exactly as streamed and as persisted by
+/// auto-save. Reasoning is NEVER copied (issue #59: it lives in the
+/// collapsible Thoughts section, a separate field, so it is excluded by
+/// construction). No marker stripping: stripping markdown markers would be
+/// lossy (code fences, table pipes, quote and header markers, artifact
+/// wrappers) and would diverge from the stored session, so the clipboard
+/// matches the saved message byte-for-byte. Pure, unit-tested below.
+fn copy_text_for(m: &UiMessage) -> &str {
+    &m.content
+}
+
+/// Issue #65: whether the Regenerate button is offered on the message at
+/// `index`. The transcript's last message only, an assistant reply, and
+/// only while idle — not generating and not waking (issue #80's wake wait
+/// counts as busy, so the button cannot fire into a half-started stream).
+///
+/// DECISION on the #61 interaction (edge case "regenerate on an incomplete
+/// last message"): an INCOMPLETE last reply keeps its #61 Retry button
+/// instead of Regenerate — Retry performs the identical drop-and-resend for
+/// failed partials, so offering both would be two buttons for one
+/// operation. Regenerate targets complete (Normal) replies. Pure,
+/// unit-tested below.
+fn regenerate_offered(
+    generating: bool,
+    waiting: bool,
+    message_count: usize,
+    index: usize,
+    m: &UiMessage,
+) -> bool {
+    !generating
+        && !waiting
+        && index + 1 == message_count
+        && m.role == "assistant"
+        && m.status == ReplyStatus::Normal
+}
+
+/// Issue #65: Regenerate's transcript surgery, pure and unit-tested below.
+/// Removes the assistant reply at `index` — offered only on the
+/// transcript's last message, re-checked here — and appends a fresh empty
+/// placeholder for the new reply to stream into.
+///
+/// Linear store, NO branching (epic open question 6): the old reply is
+/// REPLACED — gone from the transcript and from the next auto-save
+/// ([`save_current_session`] rebuilds the store nodes from `messages`), no
+/// alternative branch is kept. The fresh placeholder carries a default
+/// [`ThoughtsState`], no caption and [`ReplyStatus::Normal`], so the
+/// replaced reply's thoughts expand state (#59), caption (#60) and
+/// incomplete marker (#61) cannot leak into the new reply. The rebuilt
+/// history ([`history_from_messages`], called by [`Root::begin_generation`])
+/// drops the empty placeholder and therefore ends at the last user message.
+/// Returns false when the surgery does not apply (non-assistant, not last,
+/// out of bounds). Issue #61's [`Root::retry`] performs the same surgery
+/// inline; it was left untouched to keep the landed #61 diff minimal.
+fn replace_last_reply(messages: &mut Vec<UiMessage>, index: usize) -> bool {
+    match messages.get(index) {
+        Some(m) if m.role == "assistant" && index + 1 == messages.len() => {
+            messages.remove(index);
+            messages.push(UiMessage {
+                role: "assistant".into(),
+                content: String::new(),
+                reasoning: String::new(),
+                thoughts: ThoughtsState::default(),
+                caption: None,
+                status: ReplyStatus::Normal,
+            });
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Issue #61: rebuild the chat history from the transcript for a send or
@@ -1735,6 +1823,7 @@ impl Component for Root {
                 }
             }
             Msg::Retry(i) => self.retry(i, context),
+            Msg::Regenerate(i) => self.regenerate(i, context),
             Msg::Poll => self.poll(context),
             Msg::Stats(epoch, result) => {
                 if epoch != self.poll_epoch {
@@ -2046,6 +2135,17 @@ impl Component for Root {
                     self.error = Some(format!("copy to clipboard failed: {e}"));
                 }
             }
+            Msg::CopyMessage(i) => {
+                // Issue #65: message action-row Copy — same #58 clipboard
+                // path; the text is [copy_text_for] of the message as it
+                // stands at click time (a streaming partial copies what is
+                // on screen).
+                if let Some(m) = self.messages.get(i) {
+                    if let Err(e) = crate::clipboard::set_text(copy_text_for(m)) {
+                        self.error = Some(format!("copy to clipboard failed: {e}"));
+                    }
+                }
+            }
             Msg::ToggleThoughts(i) => {
                 // Issue #59: flip this message's Thoughts section and pin the
                 // result; the streaming flag is sampled now, at click time.
@@ -2272,6 +2372,39 @@ impl Root {
             caption: None,
             status: ReplyStatus::Normal,
         });
+        self.begin_generation(context);
+    }
+
+    /// Issue #65: Regenerate on the last assistant reply — remove that
+    /// reply and re-send the history through the last user message via the
+    /// existing send path ([`Root::begin_generation`], shared with send()
+    /// and #61's retry()). Linear store, NO branching (epic open question
+    /// 6): the old reply is REPLACED — removed from the transcript here and
+    /// from the store by the next auto-save; no alternative branch is
+    /// kept. The fresh placeholder starts with default thoughts state, no
+    /// caption and Normal status, so nothing of the replaced reply (#59
+    /// thoughts, #60 caption, #61 incomplete marker) leaks into the new
+    /// one. An error during the regenerated stream settles through
+    /// #61's [`settle_after_error`] exactly like any other stream; a
+    /// regenerate while the model is asleep rides #80's wake path
+    /// (`waiting` hides the button only while a wake is already in
+    /// flight). Not offered while generating or waking — re-checked here,
+    /// not only in the render path.
+    fn regenerate(&mut self, index: usize, context: &ComponentContext<Self>) {
+        let Some(m) = self.messages.get(index) else { return };
+        if !regenerate_offered(
+            self.generating,
+            self.waiting,
+            self.messages.len(),
+            index,
+            m,
+        ) {
+            return;
+        }
+        if !self.chat_precondition() {
+            return;
+        }
+        replace_last_reply(&mut self.messages, index);
         self.begin_generation(context);
     }
 
@@ -3466,11 +3599,16 @@ impl Root {
                             .is_text_selection_enabled(true),
                     )),
             );
-            // Right-aligned like `.st-msg--user`.
+            // Right-aligned like `.st-msg--user`; issue #65 adds the subtle
+            // action row (Copy) under the bubble, right-aligned to match.
+            let actions = self.message_actions(index, m, context, true);
             return View::from(
                 Grid::new()
                     .columns([GridLength::Star(1.0), GridLength::Auto])
-                    .children((cell(View::from(TextBlock::new().text("")), 0), cell(bubble, 1))),
+                    .children((
+                        cell(View::from(TextBlock::new().text("")), 0),
+                        cell(vstack(2.0, vec![bubble, actions]), 1),
+                    )),
             );
         }
 
@@ -3734,6 +3872,10 @@ impl Root {
             }
             ReplyFooter::None => {}
         }
+        // Issue #65: subtle action row under the reply and its footer —
+        // Copy on any message; Regenerate only where regenerate_offered
+        // holds (last assistant reply, idle, not waking).
+        column.push(self.message_actions(index, m, context, false));
         // Left-aligned like `.st-msg--assistant`.
         View::from(
             Grid::new()
@@ -3743,6 +3885,63 @@ impl Root {
                     cell(View::from(TextBlock::new().text("")), 1),
                 )),
         )
+    }
+
+    /// Issue #65: the subtle action row under a message bubble — Copy on
+    /// any message ([`copy_text_for`]); Regenerate only where
+    /// [`regenerate_offered`] holds. Small muted text buttons in the #59
+    /// Thoughts-header style (transparent background, hover surface, muted
+    /// foreground). Right-aligned under user bubbles, left-aligned under
+    /// assistant replies. Copy stays visible on the in-flight placeholder
+    /// too: it copies the partial text on screen at click time.
+    fn message_actions(
+        &self,
+        index: usize,
+        m: &UiMessage,
+        context: &mut ViewContext<Self>,
+        right_aligned: bool,
+    ) -> View {
+        let mut row = vec![View::from(
+            Button::new()
+                .content(theme::text(
+                    "Copy",
+                    11.5,
+                    theme::INK_MUTED,
+                    FontWeight::SEMI_BOLD,
+                ))
+                .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
+                .resource_overrides(theme::session_resources())
+                .on_click(context.callback(move |()| Msg::CopyMessage(index))),
+        )];
+        if regenerate_offered(
+            self.generating,
+            self.waiting,
+            self.messages.len(),
+            index,
+            m,
+        ) {
+            row.push(View::from(
+                Button::new()
+                    .content(theme::text(
+                        "Regenerate",
+                        11.5,
+                        theme::INK_MUTED,
+                        FontWeight::SEMI_BOLD,
+                    ))
+                    .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
+                    .resource_overrides(theme::session_resources())
+                    .on_click(context.callback(move |()| Msg::Regenerate(index))),
+            ));
+        }
+        let mut panel = StackPanel::new()
+            .spacing(4.0)
+            .orientation(Orientation::Horizontal)
+            .children(row)
+            .margin(Thickness::new(6.0, 0.0, 0.0, 0.0));
+        if right_aligned {
+            panel = panel.horizontal_alignment(HorizontalAlignment::Right);
+        }
+        View::from(panel)
     }
 
     /// Issue #59: the collapsible Thoughts section above an assistant reply.
@@ -6490,5 +6689,109 @@ mod tests {
         let after: Vec<String> = refreshed.iter().map(|s| s.id.clone()).collect();
         assert_eq!(before, after);
         assert_eq!(refreshed[1].title, "renamed");
+    }
+
+    // ----- issue #65: message actions — Copy and Regenerate -----
+
+    #[test]
+    fn copy_text_is_the_raw_content_per_role() {
+        // Issue #65 decision: Copy puts the RAW message content on the
+        // clipboard — the user's text as typed, the assistant's reply as
+        // raw markdown source, byte-exact against the stored message.
+        let user = msg("user", "  hi there  ", ReplyStatus::Normal);
+        assert_eq!(copy_text_for(&user), "  hi there  ");
+
+        // Assistant: the reply content only — reasoning (#59 Thoughts) is
+        // a separate field and is NEVER copied.
+        let mut assistant = msg("assistant", "reply text", ReplyStatus::Normal);
+        assistant.reasoning = "secret thinking".into();
+        assert_eq!(copy_text_for(&assistant), "reply text");
+
+        // Raw markdown source is preserved byte-for-byte: no marker
+        // stripping (fences, table pipes, headers stay as stored).
+        let markdown = "## Title\n\n```rust\nlet x = 1;\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |";
+        let m = msg("assistant", markdown, ReplyStatus::Normal);
+        assert_eq!(copy_text_for(&m), markdown);
+
+        // An empty placeholder copies empty text (harmless no-op).
+        let empty = msg("assistant", "", ReplyStatus::Normal);
+        assert_eq!(copy_text_for(&empty), "");
+    }
+
+    #[test]
+    fn regenerate_is_offered_only_on_the_last_complete_assistant_reply_when_idle() {
+        // Issue #65 acceptance: Regenerate appears only on the last
+        // assistant message and only when not generating (and not waking,
+        // #80). DECISION: an incomplete last reply keeps #61's Retry
+        // instead (identical drop-and-resend), so Regenerate requires a
+        // complete (Normal) reply.
+        let normal = msg("assistant", "done", ReplyStatus::Normal);
+        assert!(regenerate_offered(false, false, 2, 1, &normal));
+        assert!(!regenerate_offered(true, false, 2, 1, &normal));
+        assert!(!regenerate_offered(false, true, 2, 1, &normal));
+        assert!(!regenerate_offered(true, true, 2, 1, &normal));
+        // Not the last message: no Regenerate.
+        assert!(!regenerate_offered(false, false, 3, 1, &normal));
+        // A user message last: no button.
+        let user = msg("user", "hi", ReplyStatus::Normal);
+        assert!(!regenerate_offered(false, false, 1, 0, &user));
+        // Incomplete last reply: Retry covers it, not Regenerate.
+        let incomplete = msg("assistant", "partial", ReplyStatus::Incomplete);
+        assert!(!regenerate_offered(false, false, 2, 1, &incomplete));
+        assert!(retry_offered(false, false, 2, 1, &incomplete));
+    }
+
+    #[test]
+    fn regenerate_replaces_the_last_reply_and_rebuilds_history_through_the_last_user_message() {
+        // Issue #65: linear store, NO branching (epic OQ6) — the old reply
+        // is REMOVED, and the fresh placeholder carries none of the
+        // replaced reply's thoughts state, caption or status (#59/#60/#61
+        // leak check).
+        let mut messages = vec![
+            msg("user", "first question", ReplyStatus::Normal),
+            msg("assistant", "first answer", ReplyStatus::Normal),
+            msg("user", "second question", ReplyStatus::Normal),
+        ];
+        let mut old = msg("assistant", "old reply", ReplyStatus::Normal);
+        old.reasoning = "old thinking".into();
+        old.caption = Some("stop · 5 tokens".into());
+        old.thoughts = ThoughtsState { pin: Some(true) };
+        messages.push(old);
+
+        assert!(replace_last_reply(&mut messages, 3));
+        assert_eq!(messages.len(), 4);
+        // The old reply is gone; the new placeholder is pristine.
+        let fresh = &messages[3];
+        assert_eq!(fresh.role, "assistant");
+        assert_eq!(fresh.content, "");
+        assert_eq!(fresh.reasoning, "");
+        assert_eq!(fresh.caption, None);
+        assert_eq!(fresh.status, ReplyStatus::Normal);
+        assert_eq!(fresh.thoughts, ThoughtsState::default());
+
+        // The rebuilt history (what begin_generation sends) ends at the
+        // last user message — the empty placeholder drops out; the system
+        // prompt leads when set.
+        let history = history_from_messages(&messages, "be brief");
+        let roles: Vec<&str> = history.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, ["system", "user", "assistant", "user"]);
+        assert_eq!(history[3].content, "second question");
+
+        // The surgery refuses what the predicate refuses — non-assistant,
+        // not last, out of bounds — leaving the transcript untouched.
+        let mut messages = vec![
+            msg("user", "hi", ReplyStatus::Normal),
+            msg("assistant", "answer", ReplyStatus::Normal),
+        ];
+        assert!(!replace_last_reply(&mut messages, 0));
+        assert!(!replace_last_reply(&mut messages, 5));
+        assert_eq!(messages.len(), 2);
+        let mut three = vec![
+            msg("user", "a", ReplyStatus::Normal),
+            msg("assistant", "b", ReplyStatus::Normal),
+            msg("user", "c", ReplyStatus::Normal),
+        ];
+        assert!(!replace_last_reply(&mut three, 1));
+        assert_eq!(three.len(), 3);
     }
 }
