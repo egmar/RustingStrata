@@ -4025,15 +4025,19 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             else if model { reply(json!({"status": "ok", "service": "rustingstrata", "model": name, "max_context": max_context, "waiting": waiting, "slots": slots}), "200 OK") }
                             else { reply(json!({"status": if loading { "loading" } else { "no model" }}), "503 Service Unavailable") };
                     }
-                    // The page's side panel is answered here, so it stays current while a reply is generated or a
-                    // model loads. A bad Host or key falls through to `handle`, which refuses it.
-                    if let Ok(r) = &q && r.method == "GET" && matches!(r.path.as_str(), "/api/stats" | "/metrics") && let k = k.read().unwrap().clone()
+                    // The page's side panel and the all-time usage totals are answered here, so they stay current
+                    // while a reply is generated or a model loads. A bad Host or key falls through to `handle`, which refuses it.
+                    if let Ok(r) = &q && r.method == "GET" && matches!(r.path.as_str(), "/api/stats" | "/api/usage" | "/metrics") && let k = k.read().unwrap().clone()
                         && (k.any() || serve::host_ok(&r.host, &a, &allowed)) && k.who(&r.auth).is_some_and(|w| w.admin) {
                         if r.path == "/metrics" {
                             let b = st.lock().unwrap().prometheus(oc.load(Relaxed) - 1, t0.elapsed().as_secs());
                             let _ = write!(&c, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&c));
                             oc.fetch_sub(1, Relaxed);
                             return;
+                        }
+                        if r.path == "/api/usage" {
+                            let (v, status) = usage_json(&usage_file());
+                            return reply(v, status);
                         }
                         let mut g = st.lock().unwrap();
                         g.refresh_live();
@@ -6830,10 +6834,68 @@ fn publish_slots(g: &GpuModel, s: &mut serve::Stats) {
 /// The totals behind `rustingstrata stats`, next to the default models folder.
 fn usage_file() -> PathBuf { models_dir_default().with_file_name("usage.json") }
 
+/// The `GET /api/usage` answer: the same totals `rustingstrata stats` prints, loaded from `path` on every
+/// request. Each answered chat writes the file through (`Usage::add`), so the route stays current while the
+/// server runs; the gate answers it on the connection thread, never queued behind a generation.
+fn usage_json(path: &Path) -> (serde_json::Value, &'static str) {
+    match serve::Usage::load(path) {
+        Ok(u) => (json!(u), "200 OK"),
+        Err(e) => (json!({"error": {"message": format!("{e:#}"), "type": "server_error"}}), "500 Internal Server Error"),
+    }
+}
+
 fn models_dir_default() -> PathBuf {
     std::env::var_os("XDG_DATA_HOME").or_else(|| std::env::var_os("LOCALAPPDATA")).map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"))
         .join("rusting_strata").join("models")
+}
+
+#[cfg(test)]
+mod usage_route_tests {
+    use super::*;
+
+    /// `GET /api/usage` answers the usage.json totals — per model and per key, with first/last — as the
+    /// same JSON `rustingstrata stats` loads, so the route and the CLI cannot drift apart.
+    #[test]
+    fn usage_route_answers_the_totals_the_cli_reads() {
+        let p = std::env::temp_dir().join(format!("strata-usage-route-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let l = |at, model: &str| serve::Last { at, model: model.into(), prompt_tokens: 100, cached_tokens: 40,
+            completion_tokens: 20, prefill_ms: 60.0, decode_ms: 400.0, ..Default::default() };
+        serve::Usage::add(&p, "open", &l(10, "a")).unwrap();
+        serve::Usage::add(&p, "open", &l(20, "a")).unwrap();
+        serve::Usage::add(&p, "bob", &l(30, "b")).unwrap();
+        let (v, status) = usage_json(&p);
+        // The route's JSON is exactly the structure the CLI loads from the same file.
+        assert_eq!(v, json!(serve::Usage::load(&p).unwrap()));
+        std::fs::remove_file(&p).unwrap();
+        std::fs::remove_file(p.with_extension("json.lock")).unwrap();
+        assert_eq!(status, "200 OK");
+        let a = &v["models"]["a"];
+        assert_eq!((a["requests"].as_u64(), a["prompt_tokens"].as_u64(), a["cached_tokens"].as_u64(),
+            a["completion_tokens"].as_u64(), a["first"].as_u64(), a["last"].as_u64()),
+            (Some(2), Some(200), Some(80), Some(40), Some(10), Some(20)));
+        assert_eq!((a["prefill_ms"].as_f64(), a["decode_ms"].as_f64()), (Some(120.0), Some(800.0)));
+        assert_eq!(v["models"]["b"]["requests"].as_u64(), Some(1));
+        assert_eq!((v["keys"]["open"]["requests"].as_u64(), v["keys"]["bob"]["requests"].as_u64()), (Some(2), Some(1)));
+        assert_eq!(v["keys"]["bob"]["first"].as_u64(), Some(30));
+    }
+
+    /// A missing usage.json (a server that never answered a chat) is empty totals, not an error; a corrupt
+    /// one is a 500 naming the file.
+    #[test]
+    fn usage_route_missing_file_is_empty_and_a_corrupt_file_is_a_500() {
+        let p = std::env::temp_dir().join(format!("strata-usage-route-missing-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let (v, status) = usage_json(&p);
+        assert_eq!(status, "200 OK");
+        assert_eq!(v, json!({"models": {}, "keys": {}}));
+        std::fs::write(&p, b"not json").unwrap();
+        let (v, status) = usage_json(&p);
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(status, "500 Internal Server Error");
+        assert_eq!(v["error"]["type"].as_str(), Some("server_error"));
+    }
 }
 
 fn open_browser(url: &str) {

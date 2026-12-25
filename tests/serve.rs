@@ -1274,6 +1274,77 @@ fn serve_without_a_model() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `GET /api/usage` over HTTP, no model needed: the admin key gets the usage.json totals (seeded in a
+/// sandboxed LOCALAPPDATA, the same file `rustingstrata stats` reads), a customer key is refused 403 by
+/// `handle` like every admin route, a wrong or missing key 401, and the route answers on its own connection
+/// thread while another connection holds an incomplete request.
+#[test]
+fn serve_usage_route() {
+    use std::io::{Read, Write};
+    let dir = std::env::temp_dir().join(format!("strata-usage-route-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // The data-dir sandbox: usage_file() resolves to <LOCALAPPDATA>/rusting_strata/usage.json.
+    let sb = dir.join("localappdata");
+    let usage = sb.join("rusting_strata").join("usage.json");
+    let l = |at, model: &str| rusting_strata::serve::Last { at, model: model.into(), prompt_tokens: 100,
+        cached_tokens: 40, completion_tokens: 20, prefill_ms: 60.0, decode_ms: 400.0, ..Default::default() };
+    rusting_strata::serve::Usage::add(&usage, "open", &l(10, "model-a")).unwrap();
+    rusting_strata::serve::Usage::add(&usage, "open", &l(20, "model-a")).unwrap();
+    rusting_strata::serve::Usage::add(&usage, "bob", &l(30, "model-b")).unwrap();
+    std::fs::write(dir.join("keys.txt"), "acme acme-0123456789abcdef\n").unwrap();
+    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+        .args(["serve", "--addr", &addr, "--api-key", "root-0123456789abcdef", "--api-keys"]).arg(dir.join("keys.txt"))
+        .arg("--models-dir").arg(&dir)
+        .env("LOCALAPPDATA", &sb).env_remove("XDG_DATA_HOME")
+        .env_remove("STRATA_API_KEY").env_remove("STRATA_ALLOWED_HOSTS")
+        .current_dir(&dir).stderr(std::process::Stdio::null()).spawn().unwrap();
+    // The status line and body of one request.
+    let get = |raw: &str| -> (String, String) {
+        let mut c = (0..100).find_map(|_| std::net::TcpStream::connect(&addr).ok().or_else(|| { std::thread::sleep(std::time::Duration::from_millis(50)); None }))
+            .expect("server up");
+        c.write_all(raw.as_bytes()).unwrap();
+        let mut s = String::new();
+        c.read_to_string(&mut s).unwrap();
+        let (head, body) = s.split_once("\r\n\r\n").unwrap();
+        (head.lines().next().unwrap().to_string(), body.to_string())
+    };
+    let req = |path: &str, key: &str| {
+        get(&format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Length: 0\r\n\r\n"))
+    };
+    // The admin key gets the seeded totals, the same JSON `rustingstrata stats` loads from the same file.
+    let (s, b) = req("/api/usage", "root-0123456789abcdef");
+    assert!(s.contains("200"), "{s} {b}");
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v, serde_json::json!(rusting_strata::serve::Usage::load(&usage).unwrap()));
+    let a = &v["models"]["model-a"];
+    assert_eq!((a["requests"].as_u64(), a["prompt_tokens"].as_u64(), a["cached_tokens"].as_u64(),
+        a["completion_tokens"].as_u64(), a["first"].as_u64(), a["last"].as_u64()),
+        (Some(2), Some(200), Some(80), Some(40), Some(10), Some(20)));
+    assert_eq!((a["prefill_ms"].as_f64(), a["decode_ms"].as_f64()), (Some(120.0), Some(800.0)));
+    assert_eq!(v["models"]["model-b"]["requests"].as_u64(), Some(1));
+    assert_eq!((v["keys"]["open"]["requests"].as_u64(), v["keys"]["bob"]["requests"].as_u64()), (Some(2), Some(1)));
+    // A customer key is refused like every admin route, a wrong or missing key is a 401.
+    let (s, b) = req("/api/usage", "acme-0123456789abcdef");
+    assert!(s.contains("403") && b.contains("permission_error"), "{s} {b}");
+    let (s, b) = req("/api/usage", "wrong");
+    assert!(s.contains("401") && b.contains("invalid_api_key"), "{s} {b}");
+    assert!(get(&format!("GET /api/usage HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\n\r\n")).0.contains("401"));
+    // Existing routes are unchanged.
+    assert!(req("/api/stats", "root-0123456789abcdef").0.contains("200"));
+    assert!(req("/health", "").1.contains("no model"));
+    // An incomplete peer connection must not block the route: it is answered on its own connection thread.
+    let mut slow = std::net::TcpStream::connect(&addr).unwrap();
+    slow.write_all(format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: 200\r\n\r\n{{}}").as_bytes()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let (s, b) = req("/api/usage", "root-0123456789abcdef");
+    assert!(s.contains("200") && b.contains("model-a"), "{s} {b}");
+    drop(slow);
+    let _ = p.kill();
+    let _ = p.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `--parallel` outside 1..=255 is an invalid request: the server exits non-zero before it loads a model, naming the
 /// flag and the allowed range. No GPU, no model needed.
 #[test]
