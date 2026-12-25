@@ -2,6 +2,7 @@
 
 mod app;
 mod artifacts;
+mod blockplan;
 mod clipboard;
 mod engine;
 mod markdown;

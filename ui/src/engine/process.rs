@@ -702,6 +702,92 @@ mod tests {
     }
 
     #[test]
+    fn start_chat_posts_the_full_request_shape() {
+        // Issue #67: send(), #61's retry() and #65's regenerate() all share
+        // begin_generation -> start_chat, so one wire shape covers all
+        // three — retry/regenerate changed the history CONTENT (unit-tested
+        // in app.rs via history_from_messages), not the request shape. Pin
+        // the shape here: model, stream, stream_options.include_usage,
+        // options merged through, and the messages array as ordered
+        // {role, content} pairs — exactly what a retry/regenerate resend
+        // posts.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let handle = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(s.try_clone().unwrap());
+            let mut head = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.trim_end().is_empty() {
+                    break;
+                }
+                head.push_str(&line);
+            }
+            let len: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("Content-Length: "))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0);
+            let mut body = vec![0u8; len];
+            reader.read_exact(&mut body).unwrap();
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            // Minimal SSE answer so the stream finishes cleanly.
+            write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            write!(s, "data: [DONE]\n\n").unwrap();
+            s.flush().unwrap();
+            request
+        });
+        let engine = test_engine(addr);
+        let bus = super::super::new_bus();
+        // The retry/regenerate resend shape: system prompt + history through
+        // the last user message (a failed partial is already dropped by
+        // history_from_messages, unit-tested in app.rs).
+        let history = vec![
+            ChatMessage {
+                role: "system".into(),
+                content: "be brief".into(),
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "second question".into(),
+            },
+        ];
+        let generation = engine
+            .start_chat("test-model", &history, &json!({ "temperature": 0.7 }), bus.clone())
+            .unwrap();
+        let events = drain_until(
+            &bus,
+            |e| e.iter().any(|e| matches!(e, ChatEvent::Done { .. })),
+            Duration::from_secs(10),
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ChatEvent::Done { aborted: false, .. })),
+            "expected a clean Done event, got {events:?}"
+        );
+        drop(generation);
+        let request = handle.join().unwrap();
+        assert_eq!(request["model"], "test-model");
+        assert_eq!(request["stream"], true);
+        assert_eq!(request["stream_options"]["include_usage"], true);
+        // Chat options merge through alongside the fixed fields.
+        assert_eq!(request["temperature"], 0.7);
+        let messages = request["messages"].as_array().expect("messages array");
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[0]["content"], "be brief");
+        assert_eq!(messages[1]["role"], "user");
+        assert_eq!(messages[1]["content"], "second question");
+    }
+
+    #[test]
     fn stop_aborts_the_stream() {
         let (addr, handle) = mock_engine_stream();
         let engine = ProcessEngine {

@@ -1170,6 +1170,29 @@ mod tests {
     }
 
     #[test]
+    fn header_levels_map_to_font_sizes() {
+        // Issue #67 gap: only `#` was asserted (incidentally, in
+        // parses_blocks); pin all three levels, that a deeper `#` run is
+        // not a header, and that header text renders fully bold.
+        let blocks = parse("# one\n\n## two\n\n### three\n\n#### four");
+        assert_eq!(blocks.len(), 4);
+        assert!(matches!(&blocks[0], Block::Header(_, 20.0)));
+        assert!(matches!(&blocks[1], Block::Header(_, 18.0)));
+        assert!(matches!(&blocks[2], Block::Header(_, 16.0)));
+        // `####` matches no header prefix — it stays paragraph text.
+        assert!(matches!(&blocks[3], Block::Paragraph(_)));
+        // Header runs all render bold (inline_bold), markers resolved.
+        let blocks = parse("# Title **bold**");
+        let Block::Header(t, _) = &blocks[0] else {
+            panic!("expected a header, got {:?}", blocks[0])
+        };
+        let dbg = format!("{t:?}");
+        assert!(dbg.contains("text: \"Title \""), "{dbg}");
+        assert!(dbg.contains("text: \"bold\""), "{dbg}");
+        assert!(!dbg.contains("is_bold: false"), "{dbg}");
+    }
+
+    #[test]
     fn inline_bold_and_code_spans() {
         let dbg = format!("{:?}", inline("a **b** c `d` e"));
         assert!(dbg.contains("text: \"a \""), "{dbg}");

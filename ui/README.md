@@ -129,10 +129,15 @@ cd ui
 cargo test
 ```
 
-30 tests: HTTP/SSE client parsing (`engine/http.rs`), chat streaming and stop against a mock
+212 tests (issue #67 audit; count documented per the epic #4 testing issue): HTTP/SSE client
+parsing (`engine/http.rs`), chat streaming, stop and the full request shape against a mock
 engine server (`engine/process.rs`), session store shape and id rules (`engine/sessions.rs`),
-settings persistence/defaults/env overrides (`settings.rs`), artifact extraction
-(`artifacts.rs`), and the markdown subset (`markdown.rs`).
+settings persistence/defaults/env overrides (`settings.rs`), artifact extraction and title
+derivation (`artifacts.rs`), the markdown subset (`markdown.rs`), the chat view's pure block
+planning — interleaved prose/fence/artifact render ordering (`blockplan.rs`), and the app-level
+pure helpers in `app.rs` (retry/incomplete state machine, regenerate, relative timestamps,
+session list behavior, scroll pinning, thoughts state). No test requires a GPU or a live
+engine — unit tests plus the `TcpListener` mock-server pattern only.
 
 Sessions live in the engine's shared store (`chats/<id>.json` beside the models
 folder) — the **same files the web chat page uses**, so conversations open in

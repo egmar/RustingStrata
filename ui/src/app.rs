@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use windows_reactor::*;
 
 use crate::artifacts;
+use crate::blockplan::{self, PlannedBlock};
 use crate::engine::process::ProcessEngine;
 use crate::engine::{
     new_bus, Bus, ChatEvent, ChatMessage, Engine, Generation, ModelInfo, PollError, Session,
@@ -3937,17 +3938,26 @@ impl Root {
             );
         }
 
-        let mut blocks: Vec<View> = Vec::new();
-        if m.has_thoughts() {
-            // Issue #59: collapsible Thoughts section instead of the raw
-            // `thoughts:` line.
-            blocks.push(self.thoughts_view(index, m, context));
-        }
+        // Issue #67: the bubble's block order is planned by the pure
+        // blockplan module (unit-tested there, including interleaved
+        // prose/fence/artifact ordering); this loop only maps each planned
+        // item to its widget, exactly as the inline assembly did.
         let hint = empty_reply_hint(self.generating, self.waiting);
-        if m.content.is_empty() && !hint.is_empty() {
-            blocks.push(theme::text(hint, 15.0, theme::INK_MUTED, FontWeight::NORMAL));
-        }
-        for block in markdown::parse(&m.content) {
+        let mut blocks: Vec<View> = Vec::new();
+        for planned in blockplan::plan_message_blocks(&m.content, m.has_thoughts(), hint) {
+            let block = match planned {
+                PlannedBlock::Thoughts => {
+                    // Issue #59: collapsible Thoughts section instead of the raw
+                    // `thoughts:` line.
+                    blocks.push(self.thoughts_view(index, m, context));
+                    continue;
+                }
+                PlannedBlock::Hint(text) => {
+                    blocks.push(theme::text(text, 15.0, theme::INK_MUTED, FontWeight::NORMAL));
+                    continue;
+                }
+                PlannedBlock::Markdown(b) => b,
+            };
             blocks.push(match block {
                 Block::Paragraph(t) | Block::Bullet(t) | Block::Ordered(t) => {
                     let InlineText { rich, has_link } = t;
