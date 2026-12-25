@@ -1,0 +1,32 @@
+[package]
+name = "rustingstrata-ui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Native Windows (WinUI 3) desktop app for the RustingStrata inference engine"
+license-file = "../LICENSE.md"
+publish = false
+
+# Own workspace root: keeps this crate out of the engine repo's build (the root
+# Cargo.toml stays single-package, so Linux CI never sees WinUI) and makes
+# rebases from upstream conflict-free -- upstream never has a ui/ directory.
+[workspace]
+
+[dependencies]
+windows-reactor = "=0.101.0"
+windows-core = "0.101"
+# Issue #58: raw Win32 clipboard write (windows-reactor 0.101 exposes no
+# clipboard API). 0.101 matches the windows-core version above.
+windows-sys = { version = "0.101", features = ["Win32_System_DataExchange", "Win32_System_Memory"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# In-process engine (plan phase 0/5). Optional so the UI iterates fast against
+# the subprocess engine (process.rs) without compiling the engine crate.
+rusting_strata = { path = "..", optional = true }
+
+[features]
+embedded = ["dep:rusting_strata"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
