@@ -6,6 +6,24 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Monitor stats/slots poll cadence choices (issue #16), in milliseconds —
+/// the buttons offered on the Monitor page.
+pub const MONITOR_CADENCE_OPTIONS: [u64; 4] = [250, 500, 1000, 2000];
+/// The default Monitor cadence (issue #16): 500 ms, matching the original
+/// fixed stats interval.
+pub const DEFAULT_MONITOR_CADENCE_MS: u64 = 500;
+
+/// Issue #16: a persisted cadence outside the offered choices (hand-edited
+/// settings.json) falls back to the default rather than driving the poll at
+/// an arbitrary rate. Pure, unit-tested.
+pub fn sanitize_monitor_cadence(ms: u64) -> u64 {
+    if MONITOR_CADENCE_OPTIONS.contains(&ms) {
+        ms
+    } else {
+        DEFAULT_MONITOR_CADENCE_MS
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -25,6 +43,10 @@ pub struct Settings {
     pub top_p: Option<f32>,
     pub top_k: Option<u32>,
     pub max_tokens: Option<u32>,
+    /// Monitor stats/slots poll cadence in milliseconds (issue #16); one of
+    /// [`MONITOR_CADENCE_OPTIONS`]. Missing in older settings.json files =
+    /// the default via `#[serde(default)]`.
+    pub monitor_cadence_ms: u64,
 }
 
 impl Default for Settings {
@@ -39,6 +61,7 @@ impl Default for Settings {
             top_p: None,
             top_k: None,
             max_tokens: None,
+            monitor_cadence_ms: DEFAULT_MONITOR_CADENCE_MS,
         }
     }
 }
@@ -61,7 +84,13 @@ impl Settings {
     /// Load from disk; missing or corrupt file falls back to defaults.
     pub fn load() -> Self {
         match std::fs::read(Self::path()) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+            Ok(bytes) => {
+                let mut s: Self = serde_json::from_slice(&bytes).unwrap_or_default();
+                // Issue #16: a hand-edited out-of-range cadence falls back to
+                // the default instead of driving the poll at a weird rate.
+                s.monitor_cadence_ms = sanitize_monitor_cadence(s.monitor_cadence_ms);
+                s
+            }
             Err(_) => Self::default(),
         }
     }
@@ -140,6 +169,7 @@ mod tests {
         assert_eq!(s.engine_args_vec(), vec!["--gpu".to_string()]);
         assert!(s.engine_env().is_empty());
         assert_eq!(s.chat_options(), serde_json::json!({}));
+        assert_eq!(s.monitor_cadence_ms, DEFAULT_MONITOR_CADENCE_MS);
     }
 
     #[test]
@@ -175,6 +205,7 @@ mod tests {
         s.engine_args = "--gpu --backend hip --ctx 8192".into();
         s.system_prompt = "Be brief.".into();
         s.max_tokens = Some(128);
+        s.monitor_cadence_ms = 250;
         s.save().unwrap();
         let loaded = Settings::load();
         assert_eq!(loaded, s);
@@ -196,6 +227,30 @@ mod tests {
         let s = Settings::load();
         assert_eq!(s.models_dir, "D:/x");
         assert_eq!(s.engine_args, "--gpu");
+        // Issue #16: a settings.json without the cadence field loads the
+        // default (no real settings.json may exist yet).
+        assert_eq!(s.monitor_cadence_ms, DEFAULT_MONITOR_CADENCE_MS);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_cadence_falls_back_to_the_default() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        // Offered choices pass through untouched.
+        for ms in MONITOR_CADENCE_OPTIONS {
+            assert_eq!(sanitize_monitor_cadence(ms), ms);
+        }
+        for ms in [0, 100, 999, 60000] {
+            assert_eq!(sanitize_monitor_cadence(ms), DEFAULT_MONITOR_CADENCE_MS);
+        }
+        // A hand-edited settings.json with an out-of-range cadence loads the
+        // default rather than the raw value.
+        let dir = std::env::temp_dir().join(format!("strata-ui-settings-cadence-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        unsafe { std::env::set_var("LOCALAPPDATA", &dir) };
+        std::fs::create_dir_all(Settings::path().parent().unwrap()).unwrap();
+        std::fs::write(Settings::path(), r#"{"monitor_cadence_ms": 999}"#).unwrap();
+        assert_eq!(Settings::load().monitor_cadence_ms, DEFAULT_MONITOR_CADENCE_MS);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

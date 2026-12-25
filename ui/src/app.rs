@@ -27,7 +27,10 @@ use crate::preview::{advance_notice, Preview};
 use crate::theme;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
-const STATS_INTERVAL: Duration = Duration::from_millis(500);
+/// Issue #16: stats/slots poll cadence on pages other than Monitor — the
+/// sidebar engine card (state · backend · device) stays live at 2 s. The
+/// Monitor page itself polls at the user's selected cadence.
+const REDUCED_STATS_INTERVAL_MS: u64 = 2000;
 const SIDEBAR_WIDTH: f64 = 260.0;
 const RAIL_WIDTH: f64 = 72.0;
 const CONTENT_WIDTH: f64 = 990.0;
@@ -121,6 +124,17 @@ pub enum Msg {
     /// Monitor "Recent requests" table (issue #13): show all rows instead of
     /// the latest few.
     ToggleRecentAll,
+    /// Issue #16: Monitor cadence button (250/500/1000/2000 ms). Applies to
+    /// the settings form through the same path as typing and persists
+    /// immediately via the existing save machinery.
+    SetMonitorCadence(u64),
+    /// Issue #16: pause/resume the stats/slots poll. Runtime state only —
+    /// not persisted; the cadence choice is.
+    TogglePollPause,
+    /// Issue #16: the cadence auto-save round-trip finished; Ok carries the
+    /// exact snapshot written so `last_saved` re-syncs without touching the
+    /// rest of the form (issue #27 badge semantics preserved).
+    MonitorCadenceSaved(Result<crate::settings::Settings, String>),
     // Settings form fields.
     SetModelsDir(String),
     SetEngineArgs(String),
@@ -360,6 +374,9 @@ pub struct Root {
     /// banner, stale marking and recovery.
     stats_health: PollHealth,
     slots_health: PollHealth,
+    /// Issue #16: true while the user paused the stats/slots poll (Monitor
+    /// page toggle). Runtime only — not persisted; the cadence choice is.
+    paused: bool,
     /// Bumped on every engine restart; poll results tagged with an older
     /// epoch are dropped (in-flight answers from the previous engine).
     poll_epoch: u64,
@@ -463,6 +480,10 @@ fn describe(m: &Msg) -> String {
         Msg::SetPage(p) => format!("set-page {p:?}"),
         Msg::ToggleSidebar => "toggle-sidebar".into(),
         Msg::ToggleRecentAll => "toggle-recent-all".into(),
+        Msg::SetMonitorCadence(ms) => format!("set-monitor-cadence {ms}"),
+        Msg::TogglePollPause => "toggle-poll-pause".into(),
+        Msg::MonitorCadenceSaved(Ok(_)) => "monitor-cadence-saved".into(),
+        Msg::MonitorCadenceSaved(Err(e)) => format!("monitor-cadence-save-err {e}"),
         Msg::SetModelsDir(_) => "set-models-dir".into(),
         Msg::SetEngineArgs(_) => "set-engine-args".into(),
         Msg::SetHiprtc(_) => "set-hiprtc".into(),
@@ -569,6 +590,9 @@ fn apply_form_msg(settings: &mut crate::settings::Settings, msg: &Msg) -> bool {
         Msg::SetTopP(v) => settings.top_p = v.map(|x| x as f32),
         Msg::SetTopK(v) => settings.top_k = v.map(|x| x as u32),
         Msg::SetMaxTokens(v) => settings.max_tokens = v.map(|x| x as u32),
+        Msg::SetMonitorCadence(v) => {
+            settings.monitor_cadence_ms = crate::settings::sanitize_monitor_cadence(*v)
+        }
         _ => return false,
     }
     true
@@ -577,7 +601,7 @@ fn apply_form_msg(settings: &mut crate::settings::Settings, msg: &Msg) -> bool {
 /// The form-field messages that copy `defaults` into the form, in field
 /// order. Reset to defaults (issue #26) applies these through
 /// [`apply_form_msg`]; nothing is written to disk until Save settings.
-fn reset_form_msgs(defaults: &crate::settings::Settings) -> [Msg; 9] {
+fn reset_form_msgs(defaults: &crate::settings::Settings) -> [Msg; 10] {
     [
         Msg::SetModelsDir(defaults.models_dir.clone()),
         Msg::SetEngineArgs(defaults.engine_args.clone()),
@@ -588,6 +612,7 @@ fn reset_form_msgs(defaults: &crate::settings::Settings) -> [Msg; 9] {
         Msg::SetTopP(defaults.top_p.map(|x| x as f64)),
         Msg::SetTopK(defaults.top_k.map(|x| x as f64)),
         Msg::SetMaxTokens(defaults.max_tokens.map(|x| x as f64)),
+        Msg::SetMonitorCadence(defaults.monitor_cadence_ms),
     ]
 }
 
@@ -1116,6 +1141,44 @@ impl PollHealth {
 
     fn is_stale(&self) -> bool {
         self.failures >= POLL_STALE_AFTER
+    }
+}
+
+/// Issue #16: whether a poll health reads as stale on screen. While polling
+/// is paused the readings are intentionally frozen — paused polls are not
+/// failures — so issue #15's stale mark is suspended until polling resumes.
+/// Everything gated on staleness follows: the Monitor stale tags, the warning
+/// banner (suppressed while paused) and #44's fit-badge freshness gate, which
+/// must not flip badges to "Unknown" because the user paused polling.
+/// Pure, unit-tested.
+fn stale_marked(health: &PollHealth, paused: bool) -> bool {
+    !paused && health.is_stale()
+}
+
+/// Issue #16: the stats/slots poll interval for the current UI state, in
+/// milliseconds: the user's cadence while the Monitor page is visible, the
+/// reduced cadence on any other page (the sidebar engine card only needs
+/// state/backend/device), and None while paused (no polls spawn at all). An
+/// out-of-range cadence (hand-edited settings.json) falls back to the
+/// default. Pure, unit-tested.
+fn stats_poll_interval_ms(page: Page, cadence_ms: u64, paused: bool) -> Option<u64> {
+    if paused {
+        return None;
+    }
+    Some(if page == Page::Monitor {
+        crate::settings::sanitize_monitor_cadence(cadence_ms)
+    } else {
+        REDUCED_STATS_INTERVAL_MS
+    })
+}
+
+/// Issue #16: a cadence option's button label ("250 ms", "1 s"). Pure,
+/// unit-tested.
+fn cadence_label(ms: u64) -> String {
+    if ms >= 1000 && ms % 1000 == 0 {
+        format!("{} s", ms / 1000)
+    } else {
+        format!("{ms} ms")
     }
 }
 
@@ -1791,6 +1854,7 @@ impl Component for Root {
             last_stats: Instant::now(),
             stats_health: PollHealth::default(),
             slots_health: PollHealth::default(),
+            paused: false,
             poll_epoch: 0,
             engine_starting: true,
             selftest: u8::from(std::env::var("STRATA_UI_SELFTEST").is_ok()),
@@ -2037,6 +2101,36 @@ impl Component for Root {
             }
             Msg::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
             Msg::ToggleRecentAll => self.recent_show_all = !self.recent_show_all,
+            Msg::SetMonitorCadence(_) => {
+                // Issue #16: through the same form path as typing, then
+                // persisted immediately via the existing save machinery. The
+                // snapshot written is last_saved with only the cadence field
+                // updated, so the user's other unsaved form edits stay
+                // unsaved (the #27 badge keeps comparing them) and the
+                // engine-adopted models_dir provenance flag is untouched
+                // (issue #24).
+                if apply_form_msg(&mut self.settings, &message) {
+                    let mut snapshot = self.last_saved.clone();
+                    snapshot.monitor_cadence_ms = self.settings.monitor_cadence_ms;
+                    context.spawn_background(move |_| {
+                        Msg::MonitorCadenceSaved(snapshot.save().map(|_| snapshot))
+                    });
+                }
+            }
+            Msg::MonitorCadenceSaved(result) => match result {
+                // Re-sync the badge snapshot with what the auto-save wrote;
+                // a failed save leaves it untouched, so the badge lights up
+                // for the unpersisted cadence (issue #27, criterion 3).
+                Ok(saved) => self.last_saved = saved,
+                Err(e) => self.error = Some(format!("saving monitor cadence: {e}")),
+            },
+            Msg::TogglePollPause => {
+                // Issue #16: runtime-only toggle. While paused no polls spawn
+                // and last_stats keeps aging, so the first tick after resume
+                // polls at once; in-flight poll answers still land and are
+                // recorded normally.
+                self.paused = !self.paused;
+            }
             Msg::SetModelsDir(_) => {
                 apply_form_msg(&mut self.settings, &message);
                 // Typing makes the models folder the user's own value again.
@@ -2759,13 +2853,25 @@ impl Root {
         self.transcript_scroll.poll();
         self.poll_timer = Some(context.set_local_timeout(POLL_INTERVAL, || Msg::Poll));
 
-        if self.last_stats.elapsed() >= STATS_INTERVAL {
-            self.last_stats = Instant::now();
-            if let Some(engine) = self.engine.clone() {
-                let epoch = self.poll_epoch;
-                let e2 = Arc::clone(&engine);
-                context.spawn_background(move |_| Msg::Stats(epoch, e2.stats()));
-                context.spawn_background(move |_| Msg::Slots(epoch, engine.slots()));
+        // Issue #16: visibility-gated stats/slots poll. The user's cadence
+        // while the Monitor page is visible, the reduced cadence elsewhere
+        // (the sidebar engine card only needs state/backend/device), and no
+        // polls at all while paused. The 100 ms UI timer above is untouched,
+        // and chat token streaming stays push-driven (the bus drain above).
+        if let Some(interval_ms) =
+            stats_poll_interval_ms(self.page, self.settings.monitor_cadence_ms, self.paused)
+        {
+            if self.last_stats.elapsed() >= Duration::from_millis(interval_ms) {
+                self.last_stats = Instant::now();
+                if let Some(engine) = self.engine.clone() {
+                    let epoch = self.poll_epoch;
+                    let e2 = Arc::clone(&engine);
+                    // One countable line per spawn in $STRATA_UI_LOG, so the
+                    // effective cadence can be verified per time window.
+                    log_event(&format!("poll spawn page={:?} every={interval_ms}ms", self.page));
+                    context.spawn_background(move |_| Msg::Stats(epoch, e2.stats()));
+                    context.spawn_background(move |_| Msg::Slots(epoch, engine.slots()));
+                }
             }
         }
     }
@@ -3436,6 +3542,13 @@ impl Root {
                 .collect::<Vec<_>>()
                 .join(" · "),
                 None => self.status.clone(),
+            };
+            // Issue #16: while polling is paused the readings are frozen on
+            // every page; say so where the status line reads them.
+            let detail = if self.paused {
+                format!("{detail} · polls paused")
+            } else {
+                detail
             };
             let name = match self.loaded_model() {
                 Some(m) => m.id.clone(),
@@ -4670,8 +4783,10 @@ impl Root {
         // Issue #44: fit badge. The classification reads the last stats
         // answer at render time, so it updates on the existing stats poll
         // without re-fetching the model list; when the stats are missing or
-        // stale (engine unreachable) the badge reads "unknown".
-        let stats_fresh = self.stats.is_some() && !self.stats_health.is_stale();
+        // stale (engine unreachable) the badge reads "unknown". Issue #16:
+        // pausing polling suspends the stale mark, so a pause never flips
+        // the badges to "Unknown" — the last classification stays.
+        let stats_fresh = self.stats.is_some() && !stale_marked(&self.stats_health, self.paused);
         let limit = if stats_fresh {
             self.stats.as_ref().and_then(fit_limit)
         } else {
@@ -4758,6 +4873,13 @@ impl Root {
     /// when previously-received data is aging on screen does an HTTP error
     /// produce a (correctly framed) warning.
     fn poll_warning(&self) -> Option<String> {
+        // Issue #16: while polling is paused no polls are running, so there
+        // is no failure to warn about — the paused indicator on the Monitor
+        // page communicates the frozen readings instead. Failures earned
+        // before the pause resurface on resume.
+        if self.paused {
+            return None;
+        }
         let unreachable: Vec<&str> = [("stats", &self.stats_health), ("slots", &self.slots_health)]
             .into_iter()
             .filter(|(_, h)| h.unreachable > 0)
@@ -4879,6 +5001,58 @@ impl Root {
         )
     }
 
+    /// Issue #16: "paused" pill shown next to the poll controls while the
+    /// stats/slots poll is paused — an accent info tag, not a warning (the
+    /// freeze is intentional, unlike #15's amber "stale").
+    fn paused_tag() -> View {
+        View::from(
+            Border::new()
+                .background(theme::ACCENT_TINT)
+                .border_brush(theme::ACCENT)
+                .border_thickness(Thickness::uniform(1.0))
+                .corner_radius(CornerRadius::uniform(6.0))
+                .padding(Thickness::new(8.0, 3.0, 8.0, 3.0))
+                .vertical_alignment(VerticalAlignment::Center)
+                .content(theme::text("paused", 11.0, theme::ACCENT_TEXT, FontWeight::BOLD)),
+        )
+    }
+
+    /// Issue #16: Monitor-page poll controls — the cadence choice (250 ms /
+    /// 500 ms / 1 s / 2 s, persisted in Settings on click) and the
+    /// pause/resume toggle with its visible paused indicator.
+    fn poll_controls_card(&self, context: &mut ViewContext<Self>) -> View {
+        let cadence = self.settings.monitor_cadence_ms;
+        let mut row: Vec<View> = vec![theme::strong("Polling")];
+        for ms in crate::settings::MONITOR_CADENCE_OPTIONS {
+            let selected = ms == cadence;
+            let label = theme::text(
+                cadence_label(ms),
+                13.0,
+                if selected { theme::ACCENT_INK } else { theme::INK },
+                FontWeight::SEMI_BOLD,
+            );
+            let msg = Msg::SetMonitorCadence(ms);
+            row.push(if selected {
+                theme::primary_button(label, context.message(msg))
+            } else {
+                theme::secondary_button(label, context.message(msg))
+            });
+        }
+        row.push(theme::secondary_button(
+            theme::text(
+                if self.paused { "Resume" } else { "Pause" },
+                13.0,
+                theme::INK,
+                FontWeight::SEMI_BOLD,
+            ),
+            context.message(Msg::TogglePollPause),
+        ));
+        if self.paused {
+            row.push(Self::paused_tag());
+        }
+        View::from(theme::card(hrow(10.0, row)))
+    }
+
     /// Monitor empty state when the engine is not running (issue #15):
     /// distinct from the first-poll skeleton and offers the same Restart
     /// engine action as Settings.
@@ -4930,7 +5104,8 @@ impl Root {
     /// states and the first-poll skeleton cover those cases instead.
     fn engine_state_card(&self) -> Option<View> {
         let s = self.stats.as_ref()?;
-        let stale = self.stats_health.is_stale();
+        // Issue #16: suspended while paused (frozen readings are intentional).
+        let stale = stale_marked(&self.stats_health, self.paused);
         let state = s["state"].as_str().unwrap_or("?");
         let (badge_ink, badge_bg, badge_line) = match state {
             "generating" | "reading" => (theme::ACCENT_TEXT, theme::ACCENT_TINT, theme::ACCENT),
@@ -5015,6 +5190,16 @@ impl Root {
     }
 
     fn monitor_view(&self, context: &mut ViewContext<Self>) -> View {
+        // Issue #16: the subtitle reflects the effective poll state — the
+        // selected cadence, or the paused freeze.
+        let subtitle = if self.paused {
+            "Polling paused — readings frozen at the last update.".to_string()
+        } else {
+            format!(
+                "Live engine readings, refreshed every {}.",
+                cadence_label(self.settings.monitor_cadence_ms)
+            )
+        };
         let mut content: Vec<View> = vec![
             View::from(
                 TextBlock::new()
@@ -5026,11 +5211,14 @@ impl Root {
             ),
             View::from(
                 TextBlock::new()
-                    .text("Live engine readings, refreshed every 500 ms.")
+                    .text(subtitle)
                     .font_size(14.0)
                     .foreground(theme::INK_MUTED),
             ),
         ];
+
+        // Issue #16: cadence choice + pause/resume controls.
+        content.push(self.poll_controls_card(context));
 
         if let Some(banner) = self.poll_banner(context) {
             content.push(banner);
@@ -5127,7 +5315,7 @@ impl Root {
                 ));
             }
         }
-        let stats_stale = self.stats_health.is_stale();
+        let stats_stale = stale_marked(&self.stats_health, self.paused);
         if self.stats.is_some() {
             if metrics.is_empty() {
                 metrics.push(("Stats".into(), "—".into(), "no recognized fields".into()));
@@ -5301,8 +5489,9 @@ impl Root {
             ));
         }
 
-        // Slots card (per-session state).
-        let slots_stale = self.slots_health.is_stale() && self.slots.is_some();
+        // Slots card (per-session state). Issue #16: the stale mark is
+        // suspended while paused.
+        let slots_stale = stale_marked(&self.slots_health, self.paused) && self.slots.is_some();
         let header = if slots_stale {
             hrow(8.0, vec![theme::strong("Slots"), Self::stale_tag()])
         } else {
@@ -5667,6 +5856,7 @@ mod tests {
             top_p: None,
             top_k: None,
             max_tokens: None,
+            monitor_cadence_ms: 500,
         };
         let mut form = crate::settings::Settings {
             models_dir: "D:/user/models".into(),
@@ -5678,6 +5868,7 @@ mod tests {
             top_p: Some(0.9),
             top_k: Some(40),
             max_tokens: Some(128),
+            monitor_cadence_ms: 2000,
         };
         for m in reset_form_msgs(&defaults) {
             assert!(apply_form_msg(&mut form, &m));
@@ -5699,6 +5890,7 @@ mod tests {
             top_p: None,
             top_k: None,
             max_tokens: Some(128),
+            monitor_cadence_ms: 500,
         };
         assert!(apply_form_msg(&mut form, &Msg::SetTemperature(Some(0.5))));
         assert_eq!(form.temperature, Some(0.5f32));
@@ -5724,6 +5916,7 @@ mod tests {
             top_p: None,
             top_k: None,
             max_tokens: None,
+            monitor_cadence_ms: 500,
         };
         let before = form.clone();
         assert!(!apply_form_msg(&mut form, &Msg::SaveSettings));
@@ -5745,6 +5938,7 @@ mod tests {
             top_p: Some(0.9),
             top_k: Some(40),
             max_tokens: Some(128),
+            monitor_cadence_ms: 500,
         }
     }
 
@@ -5772,6 +5966,7 @@ mod tests {
             Box::new(|s| s.top_p = None),
             Box::new(|s| s.top_k = Some(1)),
             Box::new(|s| s.max_tokens = None),
+            Box::new(|s| s.monitor_cadence_ms = 250),
         ];
         for edit in edits {
             let mut form = saved.clone();
@@ -5921,6 +6116,70 @@ mod tests {
         h.record_ok(Instant::now());
         assert_eq!(h.last_http, None);
         assert_eq!(h.failures, 0);
+    }
+
+    #[test]
+    fn stats_poll_interval_gates_on_page_cadence_and_pause() {
+        // Issue #16: the user's cadence on the Monitor page, the reduced 2 s
+        // cadence on every other page (status bar stays live), and no polls
+        // at all while paused. An out-of-range cadence falls back to the
+        // default.
+        assert_eq!(stats_poll_interval_ms(Page::Monitor, 500, false), Some(500));
+        assert_eq!(stats_poll_interval_ms(Page::Monitor, 250, false), Some(250));
+        assert_eq!(stats_poll_interval_ms(Page::Monitor, 1000, false), Some(1000));
+        assert_eq!(stats_poll_interval_ms(Page::Monitor, 2000, false), Some(2000));
+        assert_eq!(stats_poll_interval_ms(Page::Chat, 500, false), Some(2000));
+        assert_eq!(stats_poll_interval_ms(Page::Models, 250, false), Some(2000));
+        assert_eq!(stats_poll_interval_ms(Page::Settings, 2000, false), Some(2000));
+        assert_eq!(stats_poll_interval_ms(Page::Monitor, 500, true), None);
+        assert_eq!(stats_poll_interval_ms(Page::Chat, 500, true), None);
+        assert_eq!(stats_poll_interval_ms(Page::Monitor, 999, false), Some(500));
+    }
+
+    #[test]
+    fn stale_mark_is_suspended_while_paused() {
+        // Issue #16 x #15: paused polls are intentional, not failures — the
+        // stale mark (and everything gated on it, e.g. #44's fit-badge
+        // freshness) is suspended while paused and returns on resume if the
+        // failures earned before the pause still stand.
+        let mut h = PollHealth::default();
+        for _ in 0..POLL_STALE_AFTER {
+            h.record_unreachable();
+        }
+        assert!(h.is_stale());
+        assert!(!stale_marked(&h, true)); // paused: suspended
+        assert!(stale_marked(&h, false)); // resumed: failures still count
+        let fresh = PollHealth::default();
+        assert!(!stale_marked(&fresh, true));
+        assert!(!stale_marked(&fresh, false));
+        // Reduced-cadence semantics: 3 missed polls at 2 s = 6 s of aging
+        // before the mark appears — the same counter, a slower clock.
+        let mut slow = PollHealth::default();
+        slow.record_unreachable();
+        slow.record_unreachable();
+        assert!(!stale_marked(&slow, false));
+        slow.record_unreachable();
+        assert!(stale_marked(&slow, false));
+    }
+
+    #[test]
+    fn cadence_labels_read_naturally() {
+        assert_eq!(cadence_label(250), "250 ms");
+        assert_eq!(cadence_label(500), "500 ms");
+        assert_eq!(cadence_label(1000), "1 s");
+        assert_eq!(cadence_label(2000), "2 s");
+    }
+
+    #[test]
+    fn apply_form_msg_sanitizes_the_monitor_cadence() {
+        // Issue #16: the cadence travels the same form path as typing
+        // (issue #26/#27 machinery) and out-of-range values fall back to the
+        // default.
+        let mut form = sample_settings("D:/models", Some(0.7));
+        assert!(apply_form_msg(&mut form, &Msg::SetMonitorCadence(250)));
+        assert_eq!(form.monitor_cadence_ms, 250);
+        assert!(apply_form_msg(&mut form, &Msg::SetMonitorCadence(999)));
+        assert_eq!(form.monitor_cadence_ms, 500);
     }
 
     #[test]
