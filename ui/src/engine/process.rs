@@ -387,6 +387,7 @@ fn run_stream(
                 Bus::push(bus, ChatEvent::Done {
                     finish: String::from("stop"),
                     usage: None,
+                    timings: None,
                     aborted: true,
                 });
                 return Ok(());
@@ -404,9 +405,12 @@ fn run_stream(
     let mut buf = [0u8; 8192];
     let mut finish = String::from("stop");
     let mut usage = None;
+    // Issue #18: the timings block arrives as a sibling of usage in the
+    // final chunk; tracked the same way for the per-chat accounting.
+    let mut timings = None;
     loop {
         if cancelled(cancel) {
-            Bus::push(bus, ChatEvent::Done { finish, usage, aborted: true });
+            Bus::push(bus, ChatEvent::Done { finish, usage, timings, aborted: true });
             return Ok(());
         }
         match response.read_chunk(&mut buf) {
@@ -416,7 +420,7 @@ fn run_stream(
                 for event in parser.push(&chunk) {
                     match event {
                         http::SseEvent::Done => {
-                            Bus::push(bus, ChatEvent::Done { finish, usage, aborted: false });
+                            Bus::push(bus, ChatEvent::Done { finish, usage, timings, aborted: false });
                             return Ok(());
                         }
                         http::SseEvent::Data(data) => {
@@ -433,6 +437,9 @@ fn run_stream(
                                 if d.usage.is_some() {
                                     usage = d.usage;
                                 }
+                                if d.timings.is_some() {
+                                    timings = d.timings;
+                                }
                             }
                         }
                     }
@@ -443,14 +450,14 @@ fn run_stream(
             }
             Err(e) => {
                 if cancelled(cancel) {
-                    Bus::push(bus, ChatEvent::Done { finish, usage, aborted: true });
+                    Bus::push(bus, ChatEvent::Done { finish, usage, timings, aborted: true });
                     return Ok(());
                 }
                 return Err(format!("stream: {e}"));
             }
         }
     }
-    Bus::push(bus, ChatEvent::Done { finish, usage, aborted: cancelled(cancel) });
+    Bus::push(bus, ChatEvent::Done { finish, usage, timings, aborted: cancelled(cancel) });
     Ok(())
 }
 
@@ -692,7 +699,7 @@ mod tests {
             .collect();
         assert_eq!(text, "Hello!");
         let done = events.iter().find_map(|e| match e {
-            ChatEvent::Done { finish, usage, aborted } => Some((finish.clone(), usage.clone(), *aborted)),
+            ChatEvent::Done { finish, usage, aborted, .. } => Some((finish.clone(), usage.clone(), *aborted)),
             _ => None,
         });
         let (finish, usage, aborted) = done.expect("a Done event");

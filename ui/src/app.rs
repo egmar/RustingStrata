@@ -19,8 +19,8 @@ use crate::artifacts;
 use crate::blockplan::{self, PlannedBlock};
 use crate::engine::process::ProcessEngine;
 use crate::engine::{
-    new_bus, Bus, ChatEvent, ChatMessage, Engine, Generation, ModelInfo, PollError, Session,
-    SessionNode, SessionSummary, SharedBus,
+    new_bus, Bus, ChatEvent, ChatMessage, ChatStats, Engine, Generation, ModelInfo, PollError,
+    Session, SessionNode, SessionSummary, SharedBus,
 };
 use crate::history::{self, History, Metric, Sample, HISTORY_CAPACITY, SPARKLINE_COLUMNS};
 use crate::markdown::{self, Block, InlineText};
@@ -179,6 +179,10 @@ pub enum Msg {
     SessionRenamed(RenameOutcome),
     DialogClosed(ContentDialogResult),
     SessionSaved(Result<(), String>),
+    /// Issue #18: the per-chat accumulated totals for the Monitor
+    /// "Per-chat totals" card, loaded from each listed chat's full JSON
+    /// (the `/api/chats` list carries only id/title/at/project).
+    ChatTotals(Vec<ChatTotal>),
     // Artifact preview pane.
     PreviewArtifact(String, String),
     ClosePreview,
@@ -394,6 +398,10 @@ pub struct Root {
     /// as the buttons.
     selftest: u8,
     sessions: Vec<SessionSummary>,
+    /// Issue #18: per-chat accumulated totals for the Monitor "Per-chat
+    /// totals" card, refreshed from the store whenever the sessions list
+    /// refreshes or the Monitor page opens.
+    chat_totals: Vec<ChatTotal>,
     session_selected: usize,
     /// The session being edited; None until the first save creates one.
     current_session: Option<Session>,
@@ -521,6 +529,7 @@ fn describe(m: &Msg) -> String {
         Msg::DialogClosed(r) => format!("dialog-closed {r:?}"),
         Msg::SessionSaved(Ok(())) => "session-saved".into(),
         Msg::SessionSaved(Err(e)) => format!("session-save-err {e}"),
+        Msg::ChatTotals(t) => format!("chat-totals {}", t.len()),
         Msg::PreviewArtifact(title, _) => format!("preview-artifact {title}"),
         Msg::ClosePreview => "close-preview".into(),
         Msg::RefreshPreview => "refresh-preview".into(),
@@ -1565,6 +1574,24 @@ fn rename_in_list(list: &mut [SessionSummary], id: &str, title: &str) -> Option<
     Some(std::mem::replace(&mut entry.title, title.to_string()))
 }
 
+/// Issue #18: one row of the Monitor "Per-chat totals" card — a listed chat
+/// and the accumulated stats its chat JSON carries (`None` when the chat
+/// has no recorded replies yet; the card renders zeros and dash means
+/// then, so old chats without the additive `stats` key display gracefully).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ChatTotal {
+    id: String,
+    title: String,
+    stats: Option<ChatStats>,
+}
+
+/// Issue #18: one decimal for a mean millisecond value, or a dash when no
+/// reply is counted yet (the mean helpers return `None` then — their
+/// divide-by-zero guard).
+fn format_mean_ms(mean: Option<f64>) -> String {
+    mean.map_or_else(|| "—".to_string(), |v| format!("{v:.1}"))
+}
+
 /// One row of the Monitor "Recent requests" table (issue #13), parsed from
 /// `Stats.recent` — the engine's `Last` (src/serve.rs): `at` (unix seconds),
 /// `model`, `system_tokens`, `cached_tokens`, `prompt_tokens`,
@@ -1912,6 +1939,7 @@ impl Component for Root {
             engine_starting: true,
             selftest: u8::from(std::env::var("STRATA_UI_SELFTEST").is_ok()),
             sessions: Vec::new(),
+            chat_totals: Vec::new(),
             session_selected: 0,
             current_session: None,
             session_filter: String::new(),
@@ -2162,6 +2190,14 @@ impl Component for Root {
                     self.transcript_scroll.reset();
                 }
                 self.page = page;
+                // Issue #18: opening the Monitor page re-reads the per-chat
+                // totals, so the card is fresh even if no list refresh
+                // happened since the last reply.
+                if page == Page::Monitor {
+                    if let Some(engine) = self.engine.clone() {
+                        self.refresh_chat_totals(context, engine);
+                    }
+                }
             }
             Msg::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
             Msg::ToggleRecentAll => self.recent_show_all = !self.recent_show_all,
@@ -2274,6 +2310,12 @@ impl Component for Root {
                 // re-sort that keeps every index-based lookup consistent).
                 sort_by_recency(&mut list);
                 self.sessions = list;
+                // Issue #18: keep the Monitor per-chat totals in step with
+                // the list — every save/delete/rename refreshes the list,
+                // so the totals follow each completed reply too.
+                if let Some(engine) = self.engine.clone() {
+                    self.refresh_chat_totals(context, engine);
+                }
             }
             Msg::SessionsFailed(e) => self.error = Some(e),
             Msg::OpenSession(i) => {
@@ -2413,6 +2455,7 @@ impl Component for Root {
                     }
                 }
             },
+            Msg::ChatTotals(totals) => self.chat_totals = totals,
             Msg::PreviewArtifact(title, html) => {
                 // Issue #63: a fresh pane-open session starts the fallback
                 // notice clock only when the pane was closed; switching
@@ -2571,6 +2614,33 @@ impl Root {
         context.spawn_background(move |_| match engine.sessions() {
             Ok(list) => Msg::Sessions(list),
             Err(e) => Msg::SessionsFailed(e),
+        });
+    }
+
+    /// Issue #18: load every listed chat's full JSON and collect its
+    /// accumulated stats for the Monitor "Per-chat totals" card. Data
+    /// source decision (QA baseline finding): `GET /api/chats` strips
+    /// everything except {id, title, at, project} server-side, so the
+    /// totals come from the same per-chat read (`GET /api/chat?id=`,
+    /// whole file) the sidebar open uses — no engine change, and the
+    /// shared store's list shape stays untouched for the web page. A chat
+    /// that fails to load (deleted mid-refresh) reports no stats and
+    /// renders as a zero/dash row rather than breaking the card.
+    fn refresh_chat_totals(&self, context: &ComponentContext<Self>, engine: Arc<ProcessEngine>) {
+        let listed: Vec<(String, String)> = self
+            .sessions
+            .iter()
+            .map(|s| (s.id.clone(), s.title.clone()))
+            .collect();
+        context.spawn_background(move |_| {
+            let totals = listed
+                .into_iter()
+                .map(|(id, title)| {
+                    let stats = engine.session(&id).ok().and_then(|s| s.stats);
+                    ChatTotal { id, title, stats }
+                })
+                .collect();
+            Msg::ChatTotals(totals)
         });
     }
 
@@ -2812,7 +2882,7 @@ impl Root {
                     self.waiting = true;
                     self.status = wake_status(elapsed);
                 }
-                ChatEvent::Done { finish, usage, aborted } => {
+                ChatEvent::Done { finish, usage, timings, aborted } => {
                     self.generating = false;
                     self.waiting = false;
                     self.generation = None;
@@ -2841,6 +2911,26 @@ impl Root {
                     self.gen_sent_at = None;
                     self.gen_first_token_at = None;
                     self.gen_stream_chars = 0;
+                    // Issue #18: fold the completed reply's usage/timings
+                    // into the chat's accumulated totals BEFORE the
+                    // auto-save below persists them. Counting semantics
+                    // (documented on [`Session::add_reply_usage`]): every
+                    // Done carrying a usage block counts — plain sends,
+                    // #61 retries, #65 regenerations and #80 wake-load
+                    // sends all funnel through this handler, and a
+                    // regenerated reply ADDS on top of the replaced one
+                    // (append-only consumption counters; regenerate's
+                    // replace-last-reply surgery does not subtract). A Done
+                    // without usage (Stop before the final chunk, errored
+                    // streams) adds nothing. take_or_create_session keeps
+                    // the accumulators on the session the save then
+                    // persists, surviving save_current_session's
+                    // take/clone.
+                    if let Some(u) = &usage {
+                        let mut session = self.take_or_create_session();
+                        session.add_reply_usage(u, timings.as_ref());
+                        self.current_session = Some(session);
+                    }
                     self.save_current_session(context);
                     if self.selftest == 3 {
                         self.selftest = 4;
@@ -2949,7 +3039,22 @@ impl Root {
         if self.messages.is_empty() {
             return;
         }
-        let mut session = self.current_session.take().unwrap_or_else(|| {
+        let mut session = self.take_or_create_session();
+        session.nodes = self.messages.iter().map(node_from_message).collect();
+        session.touch();
+        self.current_session = Some(session.clone());
+        context.spawn_background(move |_| Msg::SessionSaved(engine.save_session(&session)));
+    }
+
+    /// Issue #18: the session being edited, taken out of `current_session`
+    /// and created on first use with the same title derivation as before
+    /// (the first user message, truncated to 60 chars). Shared by
+    /// [`Root::save_current_session`] and the #18 usage accumulation in the
+    /// `ChatEvent::Done` handler, so a first reply's stats land on the very
+    /// session the save then persists — the accumulators live on the
+    /// `Session` itself and survive the take/clone round-trip.
+    fn take_or_create_session(&mut self) -> Session {
+        self.current_session.take().unwrap_or_else(|| {
             let title = self
                 .messages
                 .iter()
@@ -2957,11 +3062,7 @@ impl Root {
                 .map(|m| m.content.chars().take(60).collect::<String>())
                 .unwrap_or_else(|| "conversation".into());
             Session::new(title)
-        });
-        session.nodes = self.messages.iter().map(node_from_message).collect();
-        session.touch();
-        self.current_session = Some(session.clone());
-        context.spawn_background(move |_| Msg::SessionSaved(engine.save_session(&session)));
+        })
     }
 
     fn delete_session_at(&mut self, i: usize, context: &ComponentContext<Self>) {
@@ -5278,6 +5379,71 @@ impl Root {
         ))
     }
 
+    /// Issue #18: the Monitor "Per-chat totals" card — every listed chat
+    /// with its accumulated requests, prompt/cached/completion tokens and
+    /// mean prefill/decode ms, read from the additive optional `stats` key
+    /// this app persists on each chat JSON (schema provisional pending
+    /// epic-#4 ratification; see [`ChatStats`]). Chats without stats — old
+    /// files, or no completed reply yet — show zeros and dash means, so the
+    /// shared store's other consumers and pre-existing chats are unaffected.
+    /// Style matches the Recent requests table (issue #13).
+    fn chat_totals_card(&self) -> View {
+        let mut rows: Vec<View> = vec![theme::strong("Per-chat totals")];
+        if self.chat_totals.is_empty() {
+            rows.push(theme::label("no chats yet"));
+        } else {
+            let headers = [
+                "Chat",
+                "Requests",
+                "Prompt",
+                "Cached",
+                "Completion",
+                "Mean prefill ms",
+                "Mean decode ms",
+            ];
+            let mut cells: Vec<View> = Vec::new();
+            for (c, h) in headers.iter().enumerate() {
+                cells.push(cell_at(theme::label(*h), 0, c as i32));
+            }
+            for (r, total) in self.chat_totals.iter().enumerate() {
+                let stats = total.stats.clone().unwrap_or_default();
+                let values = [
+                    total.title.clone(),
+                    stats.requests.to_string(),
+                    stats.prompt_tokens.to_string(),
+                    stats.cached_tokens.to_string(),
+                    stats.completion_tokens.to_string(),
+                    format_mean_ms(stats.mean_prefill_ms()),
+                    format_mean_ms(stats.mean_decode_ms()),
+                ];
+                for (c, v) in values.iter().enumerate() {
+                    cells.push(cell_at(
+                        theme::text(v, 13.0, theme::INK_SOFT, FontWeight::NORMAL),
+                        (r + 1) as i32,
+                        c as i32,
+                    ));
+                }
+            }
+            rows.push(View::from(
+                Grid::new()
+                    .columns([
+                        GridLength::Star(1.0),
+                        GridLength::Auto,
+                        GridLength::Auto,
+                        GridLength::Auto,
+                        GridLength::Auto,
+                        GridLength::Auto,
+                        GridLength::Auto,
+                    ])
+                    .rows(vec![GridLength::Auto; self.chat_totals.len() + 1])
+                    .row_spacing(4.0)
+                    .column_spacing(14.0)
+                    .children(cells),
+            ));
+        }
+        View::from(theme::card(vstack(10.0, rows)))
+    }
+
     fn monitor_view(&self, context: &mut ViewContext<Self>) -> View {
         // Issue #16: the subtitle reflects the effective poll state — the
         // selected cadence, or the paused freeze.
@@ -5629,6 +5795,11 @@ impl Root {
                 theme::card(vstack(10.0, recent)).opacity(if stats_stale { 0.55 } else { 1.0 }),
             ));
         }
+
+        // Issue #18: per-chat accumulated totals, read from the store (not
+        // from the live stats poll — these are persisted per-chat
+        // accumulators, refreshed on list refreshes and page opens).
+        content.push(self.chat_totals_card());
 
         // Slots card (per-session state). Issue #16: the stale mark is
         // suspended while paused.
@@ -6690,6 +6861,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn format_mean_ms_shows_one_decimal_or_a_dash() {
+        // Issue #18: the per-chat totals card formats mean prefill/decode
+        // ms to one decimal; no counted reply yet means a dash (the mean
+        // helpers guard the divide-by-zero upstream).
+        assert_eq!(format_mean_ms(Some(200.0)), "200.0");
+        assert_eq!(format_mean_ms(Some(66.666)), "66.7");
+        assert_eq!(format_mean_ms(None), "—");
+    }
+
     fn recent_stats(entries: &[(u64, &str)]) -> serde_json::Value {
         serde_json::json!({ "recent": entries.iter().map(|(at, model)| serde_json::json!({
             "at": at,
@@ -7116,6 +7297,7 @@ mod tests {
                 },
             ],
             project: None,
+            stats: None,
         }
     }
 

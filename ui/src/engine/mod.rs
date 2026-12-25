@@ -9,7 +9,7 @@ pub mod http;
 pub mod process;
 pub mod sessions;
 
-pub use sessions::{Session, SessionNode, SessionSummary};
+pub use sessions::{ChatStats, Session, SessionNode, SessionSummary};
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -69,8 +69,16 @@ pub enum ChatEvent {
     /// A piece of reasoning (think) text.
     Reasoning(String),
     /// The reply finished; `finish` is the engine's finish reason, `usage` the
-    /// OpenAI usage object when the server sent it.
-    Done { finish: String, usage: Option<serde_json::Value>, aborted: bool },
+    /// OpenAI usage object when the server sent it. Issue #18: `timings` is
+    /// the sibling llama-server timings block of the same final chunk
+    /// (`prompt_ms` prefill / `predicted_ms` decode), carried alongside
+    /// `usage` for the per-chat token/timing accounting.
+    Done {
+        finish: String,
+        usage: Option<serde_json::Value>,
+        timings: Option<serde_json::Value>,
+        aborted: bool,
+    },
     /// Issue #80: the engine has not answered the request head yet and the
     /// wait has grown past the announce threshold — typically it is
     /// wake-loading a model. Carries the elapsed wait; the UI shows a loading

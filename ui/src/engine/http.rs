@@ -238,6 +238,11 @@ pub struct ChatDelta {
     pub reasoning: String,
     pub finish: Option<String>,
     pub usage: Option<serde_json::Value>,
+    /// Issue #18: the llama-server-shaped `timings` block (`prompt_ms`
+    /// prefill, `predicted_ms` decode). The engine sends it as a SIBLING of
+    /// `usage` in the final chunk, not inside it, so it is parsed
+    /// separately; the per-chat accounting (#18) reads its milliseconds.
+    pub timings: Option<serde_json::Value>,
 }
 
 pub fn parse_chat_delta(data: &str) -> Option<ChatDelta> {
@@ -245,6 +250,9 @@ pub fn parse_chat_delta(data: &str) -> Option<ChatDelta> {
     let mut d = ChatDelta::default();
     if let Some(u) = v.get("usage") {
         d.usage = Some(u.clone());
+    }
+    if let Some(t) = v.get("timings") {
+        d.timings = Some(t.clone());
     }
     let choice = v.get("choices")?.as_array()?.first()?;
     if let Some(f) = choice.get("finish_reason").and_then(|f| f.as_str()) {
@@ -302,6 +310,17 @@ mod tests {
         let d = parse_chat_delta(r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3}}"#).unwrap();
         assert_eq!(d.finish.as_deref(), Some("stop"));
         assert_eq!(d.usage.unwrap()["prompt_tokens"], 3);
+
+        // Issue #18: the final chunk carries `timings` as a sibling of
+        // `usage`; both are captured for the per-chat accounting.
+        let d = parse_chat_delta(
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2},"timings":{"prompt_ms":12.5,"predicted_ms":40.0}}"#,
+        )
+        .unwrap();
+        assert_eq!(d.usage.unwrap()["completion_tokens"], 2);
+        let t = d.timings.unwrap();
+        assert_eq!(t["prompt_ms"].as_f64(), Some(12.5));
+        assert_eq!(t["predicted_ms"].as_f64(), Some(40.0));
 
         assert!(parse_chat_delta("not json").is_none());
         assert!(parse_chat_delta(r#"{"choices":[]}"#).is_none());
