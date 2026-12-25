@@ -654,6 +654,12 @@ impl Keys {
 /// GGUF models under `dir` and two folder levels below it, as (name relative to `dir` with `/` separators, path,
 /// bytes over all shards), sorted by name; see `models`.
 pub fn list_models(dir: &Path) -> Vec<(String, PathBuf, u64)> {
+    list_models_meta(dir).into_iter().map(|(id, p, n, _)| (id, p, n)).collect()
+}
+
+/// `list_models` with each model's display metadata (`ModelMeta`), taken from the same GGUF head read the list
+/// filter makes — no second read, no tensor scan.
+pub fn list_models_meta(dir: &Path) -> Vec<(String, PathBuf, u64, ModelMeta)> {
     let (mut files, mut dirs) = (Vec::new(), vec![(dir.to_path_buf(), 0)]);
     while let Some((d, depth)) = dirs.pop() {
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
@@ -663,22 +669,27 @@ pub fn list_models(dir: &Path) -> Vec<(String, PathBuf, u64)> {
             files.push((id, std::fs::metadata(&p).map_or(0, |m| m.len())));
         }
     }
-    let mut out: Vec<_> = models(&files).into_iter().map(|(id, n)| (id.clone(), dir.join(id), n)).filter(|m| loads(&m.1)).collect();
-    out.sort();
+    let mut out: Vec<_> = models(&files).into_iter().map(|(id, n)| {
+        let p = dir.join(&id);
+        let (listed, meta) = loads(&p, &id);
+        (id, p, n, listed, meta)
+    }).filter(|m| m.3).map(|(id, p, n, _, meta)| (id, p, n, meta)).collect();
+    out.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
     out
 }
 
 /// Whether the GGUF at `p` is a supported model to load, not a file that only `--lora` (`general.type` "adapter"),
 /// `--mmproj` (`general.type` "mmproj"), `--draft-model` (a DFlash drafter), or `--mtp-model` (an MTP head) takes,
-/// nor an architecture or tokenizer `serve` cannot load (issues #211, #473).
-/// A file whose header does not read stays listed, so loading it says why.
-fn loads(p: &Path) -> bool {
-    let Ok(g) = crate::gguf::Gguf::head(p) else { return true };
+/// nor an architecture or tokenizer `serve` cannot load (issues #211, #473), with the display metadata read from
+/// the same head. A file whose header does not read stays listed, so loading it says why, with null metadata.
+fn loads(p: &Path, id: &str) -> (bool, ModelMeta) {
+    let Ok(g) = crate::gguf::Gguf::head(p) else { return (true, ModelMeta::default()) };
     let s = |k| g.meta.get(k).and_then(|v| v.as_str());
-    g.meta.get("general.type").is_none_or(|v| v.as_str() == Some("model"))
+    let listed = g.meta.get("general.type").is_none_or(|v| v.as_str() == Some("model"))
         && s("general.architecture").is_some_and(crate::config::is_supported_arch)
         && crate::tokenizer::Tokenizer::supports_gguf(&g)
-        && !g.is_mtp_head()
+        && !g.is_mtp_head();
+    (listed, ModelMeta::of(id, Some(&g)))
 }
 
 /// GGUF models that the Hugging Face hub cache (`hf download`, `huggingface_hub`, llama.cpp `-hf`) and llama.cpp's
@@ -686,13 +697,18 @@ fn loads(p: &Path) -> bool {
 /// `hf/<org>/<repo>/<file>` preferring `refs/main` and falling through newer snapshots so files downloaded across
 /// commits are all offered once each; llama.cpp's cache appears as `llama.cpp/<file>`.
 pub fn cached_models() -> Vec<(String, PathBuf, u64)> {
+    cached_models_meta().into_iter().map(|(id, p, n, _)| (id, p, n)).collect()
+}
+
+/// `cached_models` with each model's display metadata, from the same head reads the list filter makes.
+pub fn cached_models_meta() -> Vec<(String, PathBuf, u64, ModelMeta)> {
     let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     let home = env("HOME").or_else(|| env("USERPROFILE")).unwrap_or_default();
     let cache = env("XDG_CACHE_HOME").unwrap_or_else(|| home.join(".cache"));
     let hub = env("HF_HUB_CACHE").or_else(|| env("HF_HOME").map(|h| h.join("hub"))).unwrap_or_else(|| cache.join("huggingface/hub"));
-    let mut out = hub_models(&hub);
+    let mut out = hub_models_meta(&hub);
     let llama = env("LLAMA_CACHE").unwrap_or_else(|| cache.join("llama.cpp"));
-    out.extend(list_models(&llama).into_iter().map(|(id, p, n)| (format!("llama.cpp/{id}"), p, n)));
+    out.extend(list_models_meta(&llama).into_iter().map(|(id, p, n, m)| (format!("llama.cpp/{id}"), p, n, m)));
     out
 }
 
@@ -701,6 +717,11 @@ pub fn cached_models() -> Vec<(String, PathBuf, u64)> {
 /// the first complete, loadable model seen for each relative file path so incomplete or multi-commit
 /// snapshots neither hide nor duplicate cached models (issue #473).
 pub fn hub_models(hub: &Path) -> Vec<(String, PathBuf, u64)> {
+    hub_models_meta(hub).into_iter().map(|(id, p, n, _)| (id, p, n)).collect()
+}
+
+/// `hub_models` with each model's display metadata, from the same head reads the list filter makes.
+fn hub_models_meta(hub: &Path) -> Vec<(String, PathBuf, u64, ModelMeta)> {
     let mut out = Vec::new();
     for repo in std::fs::read_dir(hub).into_iter().flatten().flatten().map(|e| e.path()) {
         let Some(name) = repo.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("models--")) else { continue };
@@ -723,16 +744,16 @@ pub fn hub_models(hub: &Path) -> Vec<(String, PathBuf, u64)> {
         let mut seen = std::collections::HashSet::new();
         let mut found = Vec::new();
         for snap in main.into_iter().chain(dirs) {
-            for (id, p, n) in list_models(&snap) {
+            for (id, p, n, m) in list_models_meta(&snap) {
                 if seen.insert(id.clone()) {
-                    found.push((format!("hf/{prefix}/{id}"), p, n));
+                    found.push((format!("hf/{prefix}/{id}"), p, n, m));
                 }
             }
         }
-        found.sort();
+        found.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
         out.extend(found);
     }
-    out.sort();
+    out.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
     out
 }
 
@@ -828,6 +849,197 @@ fn shard_parts(n: &str) -> Option<(&str, u32, u32)> {
     let digits = |s: &str| s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit());
     if !digits(total) || !digits(i) { return None; }
     Some((stem, i.parse().ok()?, total.parse().ok()?))
+}
+
+/// The display metadata of one listed model, read from its GGUF head — the same cheap read `loads` makes to
+/// filter the list, so no second read and no tensor scan. Every field is None when the header does not read:
+/// the model stays listed (so loading it says why) with null metadata (issue #38).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ModelMeta {
+    /// `general.name`, else the id with the shard suffix and `.gguf` stripped.
+    pub name: Option<String>,
+    /// `general.architecture`.
+    pub arch: Option<String>,
+    /// The dominant tensor quantization, when a tensor carries a type the engine knows.
+    pub quant: Option<String>,
+    /// `general.parameter_count`, when the file carries it.
+    pub params: Option<u64>,
+    /// The shard count: `split.count`, else the id's shard suffix, else 1.
+    pub shards: Option<u64>,
+}
+
+impl ModelMeta {
+    /// The metadata of the model listed under `id`, from its GGUF head. `head` is None when the header does not
+    /// read — every field stays None then.
+    pub fn of(id: &str, head: Option<&crate::gguf::Gguf>) -> ModelMeta {
+        let Some(g) = head else { return ModelMeta::default() };
+        let s = |k| g.meta.get(k).and_then(|v| v.as_str());
+        ModelMeta {
+            name: Some(s("general.name").filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| name_of_id(id))),
+            arch: s("general.architecture").map(str::to_string),
+            quant: dominant_quant(g),
+            params: g.meta.get("general.parameter_count").and_then(|v| v.as_u64()),
+            shards: Some(g.meta.get("split.count").and_then(|v| v.as_u64())
+                .or_else(|| shard_parts(id).map(|(_, _, total)| total as u64))
+                .unwrap_or(1)),
+        }
+    }
+}
+
+/// The id of a listed model as a display name: the shard suffix and `.gguf` stripped
+/// ("dir/name-00001-of-00002.gguf" gives "dir/name").
+pub fn name_of_id(id: &str) -> String {
+    match shard_parts(id) {
+        Some((stem, _, _)) => stem.to_string(),
+        None => id.strip_suffix(".gguf").unwrap_or(id).to_string(),
+    }
+}
+
+/// The dominant tensor quantization of a head: the GGML type holding the most elements (ties: the most tensors,
+/// then the lower type id), as `GgmlType::name`. Types the engine does not know do not vote; None when no tensor
+/// has a known type. Reads only the tensor list the head already parsed, never tensor data.
+fn dominant_quant(g: &crate::gguf::Gguf) -> Option<String> {
+    let mut counts: std::collections::BTreeMap<u32, (u128, u64, &'static str)> = std::collections::BTreeMap::new();
+    for t in g.tensors.values() {
+        let Ok(kind) = crate::quant::GgmlType::from_u32(t.ty) else { continue };
+        let e = counts.entry(t.ty).or_insert((0, 0, kind.name()));
+        e.0 = e.0.saturating_add(t.dims.iter().fold(1u128, |a, &d| a.saturating_mul(d as u128)));
+        e.1 += 1;
+    }
+    counts.into_iter()
+        .max_by(|a, b| a.1.0.cmp(&b.1.0).then(a.1.1.cmp(&b.1.1)).then(b.0.cmp(&a.0)))
+        .map(|(_, (_, _, name))| name.to_string())
+}
+
+#[cfg(test)]
+mod model_meta_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn push_str(b: &mut Vec<u8>, s: &str) {
+        b.extend((s.len() as u64).to_le_bytes());
+        b.extend(s.as_bytes());
+    }
+
+    /// A minimal GGUF v3 file: the metadata as (key, value type, little-endian value bytes) and the tensors as
+    /// (name, dims, GGML type id), all at data offset 0, then `tail` zero bytes so every tensor fits (the head
+    /// read checks each tensor's extent against the file end).
+    fn write_gguf(path: &Path, kvs: &[(&str, u32, Vec<u8>)], tensors: &[(&str, &[u64], u32)], tail: usize) {
+        let mut b = Vec::new();
+        b.extend(b"GGUF");
+        b.extend(3u32.to_le_bytes());
+        b.extend((tensors.len() as u64).to_le_bytes());
+        b.extend((kvs.len() as u64).to_le_bytes());
+        for (k, t, v) in kvs {
+            push_str(&mut b, k);
+            b.extend(t.to_le_bytes());
+            b.extend(v);
+        }
+        for (name, dims, ty) in tensors {
+            push_str(&mut b, name);
+            b.extend((dims.len() as u32).to_le_bytes());
+            for d in *dims { b.extend(d.to_le_bytes()); }
+            b.extend(ty.to_le_bytes());
+            b.extend(0u64.to_le_bytes());
+        }
+        b.resize(b.len().next_multiple_of(32), 0);
+        b.resize(b.len() + tail, 0);
+        std::fs::write(path, b).unwrap();
+    }
+
+    fn kv_str(v: &str) -> Vec<u8> { let mut b = Vec::new(); push_str(&mut b, v); b }
+    fn kv_u32(v: u32) -> Vec<u8> { v.to_le_bytes().to_vec() }
+    fn kv_u64(v: u64) -> Vec<u8> { v.to_le_bytes().to_vec() }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("strata-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn name_of_id_strips_shard_suffix_and_gguf() {
+        assert_eq!(name_of_id("model.gguf"), "model");
+        assert_eq!(name_of_id("q/model-00001-of-00002.gguf"), "q/model");
+        assert_eq!(name_of_id("q/model-00002-of-00002.gguf"), "q/model");
+        assert_eq!(name_of_id("hf/org/repo/model-00001-of-00003.gguf"), "hf/org/repo/model");
+        assert_eq!(name_of_id("alias"), "alias");
+        // Not a shard suffix (four-digit total): only `.gguf` comes off.
+        assert_eq!(name_of_id("dir/model-00001-of-0002.gguf"), "dir/model-00001-of-0002");
+    }
+
+    #[test]
+    fn model_meta_reads_name_arch_quant_params_shards() {
+        let d = temp_dir("issue38-meta");
+        let p = d.join("model.gguf");
+        // One Q4_K matrix (256 elements) against three F32 vectors (4 elements each): the elements decide the
+        // dominant quant, not the tensor count.
+        write_gguf(&p, &[
+            ("general.name", 8, kv_str("Test Model")),
+            ("general.architecture", 8, kv_str("testarch")),
+            ("general.parameter_count", 10, kv_u64(12345)),
+        ], &[
+            ("blk.0.ffn.weight", &[256], 12),   // Q4_K
+            ("blk.0.attn_norm.weight", &[4], 0), // F32
+            ("blk.1.attn_norm.weight", &[4], 0),
+            ("blk.2.attn_norm.weight", &[4], 0),
+        ], 144);
+        let head = crate::gguf::Gguf::head(&p).unwrap();
+        let meta = ModelMeta::of("model.gguf", Some(&head));
+        assert_eq!(meta.name.as_deref(), Some("Test Model"));
+        assert_eq!(meta.arch.as_deref(), Some("testarch"));
+        assert_eq!(meta.quant.as_deref(), Some("Q4_K"));
+        assert_eq!(meta.params, Some(12345));
+        assert_eq!(meta.shards, Some(1));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn model_meta_falls_back_to_id_name_and_counts_shards() {
+        let d = temp_dir("issue38-shards");
+        let p = d.join("model-00001-of-00002.gguf");
+        write_gguf(&p, &[
+            ("general.architecture", 8, kv_str("testarch")),
+            ("split.count", 4, kv_u32(2)),
+        ], &[("blk.0.ffn.weight", &[256], 23)], 136); // IQ4_XS
+        let head = crate::gguf::Gguf::head(&p).unwrap();
+        let meta = ModelMeta::of("q/model-00001-of-00002.gguf", Some(&head));
+        // No general.name: the id with the shard suffix and .gguf stripped.
+        assert_eq!(meta.name.as_deref(), Some("q/model"));
+        assert_eq!(meta.arch.as_deref(), Some("testarch"));
+        assert_eq!(meta.quant.as_deref(), Some("IQ4_XS"));
+        assert_eq!(meta.params, None);
+        assert_eq!(meta.shards, Some(2));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn model_meta_shards_from_id_suffix_without_split_count() {
+        let d = temp_dir("issue38-suffix");
+        let p = d.join("m-00001-of-00003.gguf");
+        write_gguf(&p, &[("general.architecture", 8, kv_str("testarch"))], &[("w", &[4], 0)], 16);
+        let head = crate::gguf::Gguf::head(&p).unwrap();
+        let meta = ModelMeta::of("m-00001-of-00003.gguf", Some(&head));
+        assert_eq!(meta.name.as_deref(), Some("m"));
+        assert_eq!(meta.shards, Some(3));
+        assert_eq!(meta.quant.as_deref(), Some("F32"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn model_meta_null_when_header_does_not_read() {
+        // No head: every field null.
+        assert_eq!(ModelMeta::of("broken.gguf", None), ModelMeta::default());
+        // A file whose header does not read stays listed, with null metadata.
+        let d = temp_dir("issue38-broken");
+        let p = d.join("broken.gguf");
+        std::fs::write(&p, b"this is not a GGUF file").unwrap();
+        let (listed, meta) = loads(&p, "broken.gguf");
+        assert!(listed);
+        assert_eq!(meta, ModelMeta::default());
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 /// The parts of an OpenAI chat completion request that strata uses. Sampling fields left out fall back to the

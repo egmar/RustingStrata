@@ -4143,7 +4143,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             // ponytail: the folders are read for every list; cache the names if a client polls hard.
                             if who.as_ref().is_some_and(|w| w.admin) {
                                 let mut seen: Vec<String> = m.into_iter().collect();
-                                for (id, p, _) in offered(&offer.0, offer.1.as_ref(), &offer.2.lock().unwrap(), &offer.3) {
+                                for (id, p, _, _) in offered(&offer.0, offer.1.as_ref(), &offer.2.lock().unwrap(), &offer.3) {
                                     let id = if p.section.is_some() { id } else {
                                         let id = stem(&p.path);
                                         if id == file { continue; }
@@ -6054,7 +6054,7 @@ impl Serving {
     fn name(&self, target: &ModelTarget) -> String {
         target.route(&self.routed).map(|r| r.alias.clone()).or_else(|| self.alias.clone()).unwrap_or_else(|| stem(&target.path))
     }
-    fn models(&self) -> Vec<(String, ModelTarget, u64)> { offered(&self.dir, self.model.as_ref(), &self.extra.lock().unwrap(), &self.routed) }
+    fn models(&self) -> Vec<(String, ModelTarget, u64, serve::ModelMeta)> { offered(&self.dir, self.model.as_ref(), &self.extra.lock().unwrap(), &self.routed) }
     /// The model a chat request names when it is not `loaded` and the server offers it (by file name, as
     /// `/v1/models` lists it, or by its name in the page's list): the server loads it for the request, as the page's
     /// model switch does. Only an admin key may (customer keys may not load models), and a name that no offered
@@ -6071,7 +6071,7 @@ impl Serving {
     /// section's name comes first, even before the loaded model's file name; `models`, the offered models, are only
     /// read when no section has the name and the loaded model does not either.
     fn other_model(want: &str, loaded: Option<(&ModelTarget, String)>, routed: &[Routed],
-                   models: impl FnOnce() -> Vec<(String, ModelTarget, u64)>) -> Option<ModelTarget> {
+                   models: impl FnOnce() -> Vec<(String, ModelTarget, u64, serve::ModelMeta)>) -> Option<ModelTarget> {
         let not_loaded = |t: &ModelTarget| loaded.as_ref().is_none_or(|(l, _)| !t.same(l));
         if let Some(target) = ModelTarget::by_alias(want, routed) {
             return not_loaded(&target).then_some(target);
@@ -6081,7 +6081,7 @@ impl Serving {
         let named = |p: &Path| want == stem(p) || p.file_stem().and_then(|n| n.to_str()) == Some(want);
         if loaded.as_ref().is_some_and(|(p, name)| want == name || named(&p.path)) { return None; }
         // ponytail: two files with one name in different folders: the first of the list is meant.
-        models().into_iter().find(|(id, t, _)| named(&t.path) || want == id).map(|m| m.1).filter(not_loaded)
+        models().into_iter().find(|(id, t, _, _)| named(&t.path) || want == id).map(|m| m.1).filter(not_loaded)
     }
 
     /// Adds a GGUF file from anywhere on this computer to the list (`/api/load` with `path`). Only the file's
@@ -6567,17 +6567,22 @@ fn model_name(file: &str) -> String {
 /// The models the server offers: the models folder, the Hugging Face and llama.cpp caches, then `--model` and the
 /// files `/api/load` was given by path, if they are elsewhere. The `--router` models come first, in file order, under
 /// their aliases.
-fn offered(dir: &Path, model: Option<&PathBuf>, extra: &[PathBuf], routed: &[Routed]) -> Vec<(String, ModelTarget, u64)> {
-    let mut v = serve::list_models(dir);
-    for m in serve::cached_models() { if !v.iter().any(|x| x.1 == m.1) { v.push(m); } }
+fn offered(dir: &Path, model: Option<&PathBuf>, extra: &[PathBuf], routed: &[Routed]) -> Vec<(String, ModelTarget, u64, serve::ModelMeta)> {
+    let mut v = serve::list_models_meta(dir);
+    for m in serve::cached_models_meta() { if !v.iter().any(|x| x.1 == m.1) { v.push(m); } }
     for p in model.into_iter().chain(extra) {
-        if !v.iter().any(|x| same_file(&x.1, p)) { v.push((p.display().to_string(), p.clone(), std::fs::metadata(p).map_or(0, |m| m.len()))); }
+        if !v.iter().any(|x| same_file(&x.1, p)) {
+            let id = p.display().to_string();
+            let meta = serve::ModelMeta::of(&id, Gguf::head(p).ok().as_ref());
+            v.push((id, p.clone(), std::fs::metadata(p).map_or(0, |m| m.len()), meta));
+        }
     }
     // Hide folder/cache copies of routed files, but keep every section, including aliases of one file.
-    v.retain(|(_, p, _)| !routed.iter().any(|r| same_file(p, &r.path)));
+    v.retain(|(_, p, _, _)| !routed.iter().any(|r| same_file(p, &r.path)));
     routed.iter().enumerate().map(|(i, r)| {
-        (r.alias.clone(), ModelTarget::routed(i, r), std::fs::metadata(&r.path).map_or(0, |m| m.len()))
-    }).chain(v.into_iter().map(|(id, p, n)| (id, ModelTarget::file(p), n))).collect()
+        let meta = serve::ModelMeta::of(&r.alias, Gguf::head(&r.path).ok().as_ref());
+        (r.alias.clone(), ModelTarget::routed(i, r), std::fs::metadata(&r.path).map_or(0, |m| m.len()), meta)
+    }).chain(v.into_iter().map(|(id, p, n, m)| (id, ModelTarget::file(p), n, m))).collect()
 }
 
 /// The file of a `--router` model: `model` as a path (relative to `base`, the router file's folder), else a Hugging
@@ -7027,7 +7032,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             // Keep the remembered model selected, and tell the page whether it is actually asleep.
             let asleep = s.asleep.lock().unwrap().clone();
             let efforts = s.stats.lock().unwrap().efforts.clone();
-            let models: Vec<_> = s.models().into_iter().map(|(id, target, n)| {
+            let models: Vec<_> = s.models().into_iter().map(|(id, target, n, meta)| {
                 let p = &target.path;
                 let unloaded = asleep.as_ref().is_some_and(|(a, _)| a.same(&target));
                 let image = match e.aux.iter().find(|(k, _)| same_file(k, p)).and_then(|(_, a)| a.0.as_ref()) {
@@ -7039,7 +7044,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     .filter(|b| engine.backend.as_deref().is_none_or(|selected| selected == *b))
                     .filter(|b| calibration_path(p, b, &engine.device).is_file()).collect();
                 json!({"id": id, "bytes": n, "image": image, "calibrations": calibrations,
-                    "loaded": l.as_ref().is_some_and(|l| l.target.same(&target)) || unloaded, "unloaded": unloaded})
+                    "loaded": l.as_ref().is_some_and(|l| l.target.same(&target)) || unloaded, "unloaded": unloaded,
+                    "name": meta.name, "arch": meta.arch, "quant": meta.quant, "params": meta.params, "shards": meta.shards})
             }).collect();
             // The values in effect: with a model loaded, `chunk` and `mtp` include its calibration.
             let dynamic_on = match l.as_ref().map(|l| &l.r) {
@@ -8020,7 +8026,7 @@ mod preset_tests {
                 let pick = |want, loaded: Option<&str>| {
                     let current = loaded.map(|name| super::ModelTarget::by_alias(name, &routed).unwrap());
                     super::Serving::other_model(want, current.as_ref().zip(loaded.map(String::from)), &routed,
-                        || routed.iter().enumerate().map(|(i, r)| (r.alias.clone(), super::ModelTarget::routed(i, r), 0)).collect())
+                        || routed.iter().enumerate().map(|(i, r)| (r.alias.clone(), super::ModelTarget::routed(i, r), 0, rusting_strata::serve::ModelMeta::default())).collect())
                         .map(|t| t.path)
                 };
                 assert_eq!(pick(alias, None), Some("new.gguf".into()));
