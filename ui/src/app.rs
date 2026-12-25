@@ -92,6 +92,11 @@ pub enum Msg {
     /// The bool is the Shift state at release, used when no
     /// `ComposerEnterDown` was observed for the press.
     ComposerEnterUp(bool),
+    /// Issue #66: a suggestion card in the new-chat empty state was clicked
+    /// — prefill the composer with the card's prompt (prefill only, never
+    /// sends) and return keyboard focus to the composer. Carries the card's
+    /// index into [`SUGGESTIONS`].
+    Suggestion(usize),
     Send,
     Stop,
     /// Issue #61: Retry button on an incomplete reply — resends the
@@ -406,6 +411,10 @@ pub struct Root {
     /// Transcript auto-scroll (issue #53): follow state, metrics observation
     /// and the `ScrollView` element reference.
     transcript_scroll: TranscriptScroll,
+    /// Issue #66: focus handle for the composer TextBox — a suggestion card
+    /// click returns keyboard focus to the composer after prefilling
+    /// (reactor 0.101 `ElementRef::request_focus`).
+    composer_focus: ElementRef<TextBox>,
 }
 
 /// Opt-in event log for headless verification and diagnostics: when
@@ -439,6 +448,7 @@ fn describe(m: &Msg) -> String {
         Msg::Composer(_) => "composer".into(),
         Msg::ComposerEnterDown(shift) => format!("composer-enter-down shift={shift}"),
         Msg::ComposerEnterUp(shift) => format!("composer-enter-up shift={shift}"),
+        Msg::Suggestion(i) => format!("suggestion {i}"),
         Msg::Send => "send".into(),
         Msg::Stop => "stop".into(),
         Msg::Retry(i) => format!("retry {i}"),
@@ -609,6 +619,52 @@ fn has_unsaved_changes(
 /// Enter and the Send button can never disagree. Pure, unit-tested below.
 fn enter_sends(composer: &str, generating: bool, shift: bool) -> bool {
     !shift && !generating && !composer.trim().is_empty()
+}
+
+/// Issue #66: the new-chat empty-state suggestion cards — (card label,
+/// composer prefill). Pure data: the empty state renders one card per entry
+/// and a click prefills the composer with the entry's prompt (prefill only;
+/// the user reviews and sends — see [`empty_state_visible`]).
+const SUGGESTIONS: [(&str, &str); 3] = [
+    (
+        "Explain a Rust concept",
+        "Explain the Rust borrow checker with a small code example.",
+    ),
+    (
+        "Write an HTML page I can preview",
+        "Write a tiny HTML page in a fenced html code block that displays the text: hello from RustingStrata",
+    ),
+    (
+        "Help me debug an error",
+        // Single line on purpose (QA round 1): a multi-line prefill gets its
+        // newlines normalized by WinUI ("\n" → "\r\n") on the way into the
+        // TextBox, which made the prefill readback differ byte-for-byte.
+        "Help me debug this error: ",
+    ),
+];
+
+/// Issue #66: whether the empty-state suggestion block is visible. Pure,
+/// unit-tested below. Visible only when ALL hold: the transcript is empty,
+/// the composer holds no text, and this is a fresh new chat (no session
+/// open). Documented edge cases:
+/// - a whitespace-only composer still counts as empty (the same trim
+///   [`enter_sends`] and [`Root::send`] apply), so typing spaces cannot
+///   strand the user on an empty transcript with no hint;
+/// - clearing the composer in a fresh chat brings the block back (the
+///   predicate is a pure function of the current state); once a message was
+///   sent the transcript is non-empty, so it never returns;
+/// - if every message of an OPEN session were deleted, the block stays
+///   hidden because a session is open — the block exists for fresh new
+///   chats only. `Msg::SessionLoaded` populates messages and opens the
+///   session, so opening an existing session never shows it.
+fn empty_state_visible(message_count: usize, composer: &str, session_open: bool) -> bool {
+    message_count == 0 && composer.trim().is_empty() && !session_open
+}
+
+/// Issue #66: the composer prefill for a suggestion card click — the card's
+/// prompt, or None for an out-of-range index. Pure, unit-tested below.
+fn suggestion_prefill(index: usize) -> Option<&'static str> {
+    SUGGESTIONS.get(index).map(|(_, prefill)| *prefill)
 }
 
 /// Whether the loaded model's row Unload button is enabled (issue #40): never
@@ -1756,6 +1812,7 @@ impl Component for Root {
             preview_notice_shown: false,
             preset: 0,
             transcript_scroll: TranscriptScroll::new(),
+            composer_focus: ElementRef::new(),
         }
     }
 
@@ -1888,6 +1945,30 @@ impl Component for Root {
                 }
                 if enter_sends(&self.composer, self.generating, shift) {
                     self.send(context);
+                }
+            }
+            Msg::Suggestion(i) => {
+                // Issue #66: prefill only — the user reviews the prompt and
+                // sends with Enter or the Send button. The click itself
+                // focuses the card button, so keyboard focus is explicitly
+                // returned to the composer; reactor 0.101's
+                // `ElementRef::request_focus` enqueues a native
+                // `Focus(FocusState::Programmatic)` on the published TextBox
+                // (a no-op returning false when the composer is not currently
+                // published — e.g. another page is showing).
+                //
+                // Known limitation (QA round 1, explicitly accepted): WinUI
+                // resets the caret to offset 0 when Text is set
+                // programmatically, and reactor 0.101 exposes no
+                // caret/selection API (TextBox declares no selection methods
+                // and ElementRef has no TextBox specialization), so the caret
+                // cannot be moved to the end of the prefill. Users who want
+                // to append text click at the end first (or press Ctrl+End);
+                // the expected flow is review + Enter, which works regardless
+                // of caret position.
+                if let Some(prefill) = suggestion_prefill(i) {
+                    self.composer = prefill.to_string();
+                    let _ = self.composer_focus.request_focus();
                 }
             }
             Msg::Send => self.send(context),
@@ -3618,6 +3699,44 @@ impl Root {
 
     // ----- chat page -----
 
+    /// Issue #66: the new-chat empty state — a short heading plus one card
+    /// per [`SUGGESTIONS`] entry, replacing the single muted line. A card
+    /// click prefills the composer (`Msg::Suggestion`); it never sends.
+    fn empty_state_view(&self, context: &mut ViewContext<Self>) -> View {
+        let cards: Vec<View> = SUGGESTIONS
+            .iter()
+            .enumerate()
+            .map(|(i, (label, _))| {
+                View::from(
+                    Button::new()
+                        .content(theme::text(*label, 14.0, theme::INK, FontWeight::MEDIUM))
+                        .padding(Thickness::new(16.0, 10.0, 16.0, 10.0))
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .resource_overrides(theme::secondary_resources())
+                        .on_click(context.message(Msg::Suggestion(i))),
+                )
+            })
+            .collect();
+        View::from(
+            Border::new()
+                .max_width(720.0)
+                .margin(Thickness::new(40.0, 40.0, 40.0, 0.0))
+                .content(vstack(
+                    12.0,
+                    vec![
+                        theme::strong("Start a new chat"),
+                        theme::text(
+                            "Send a message, or pick a suggestion to prefill the composer:",
+                            13.0,
+                            theme::INK_MUTED,
+                            FontWeight::NORMAL,
+                        ),
+                        vstack(8.0, cards),
+                    ],
+                )),
+        )
+    }
+
     fn chat_column(&self, context: &mut ViewContext<Self>) -> View {
         let transcript: Vec<View> = self
             .messages
@@ -3626,14 +3745,30 @@ impl Root {
             .map(|(i, m)| self.message_view(i, m, context))
             .collect();
         let transcript = if transcript.is_empty() {
-            vec![View::from(
-                TextBlock::new()
-                    .text("Send a message to start chatting.")
-                    .font_size(14.0)
-                    .foreground(theme::INK_MUTED)
-                    .horizontal_alignment(HorizontalAlignment::Center)
-                    .margin(Thickness::uniform(40.0)),
-            )]
+            // Issue #66: in a fresh new chat the suggestion block REPLACES
+            // the single muted line — it hides once text is typed or a
+            // message is sent, and the old line does not come back (the
+            // composer already holds the draft). The muted line is kept only
+            // for the open-session edge case (an existing session whose
+            // transcript is empty), preserving the old behavior there.
+            if empty_state_visible(
+                self.messages.len(),
+                &self.composer,
+                self.current_session.is_some(),
+            ) {
+                vec![self.empty_state_view(context)]
+            } else if self.current_session.is_some() {
+                vec![View::from(
+                    TextBlock::new()
+                        .text("Send a message to start chatting.")
+                        .font_size(14.0)
+                        .foreground(theme::INK_MUTED)
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        .margin(Thickness::uniform(40.0)),
+                )]
+            } else {
+                Vec::new()
+            }
         } else {
             transcript
         };
@@ -3713,6 +3848,9 @@ impl Root {
                         .placeholder_text("Message RustingStrata…")
                         .accepts_return(true)
                         .text(self.composer.clone())
+                        // Issue #66: focus handle so a suggestion card click
+                        // can return keyboard focus to the composer.
+                        .element_ref(&self.composer_focus)
                         .background(Color::transparent())
                         .border_thickness(Thickness::uniform(0.0))
                         .padding(Thickness::new(8.0, 6.0, 8.0, 6.0))
@@ -7045,5 +7183,60 @@ mod tests {
         ];
         assert!(!replace_last_reply(&mut three, 1));
         assert_eq!(three.len(), 3);
+    }
+
+    #[test]
+    fn empty_state_visible_only_on_a_fresh_empty_new_chat() {
+        // Issue #66 acceptance: a new chat shows the suggestion block.
+        assert!(empty_state_visible(0, "", false));
+        // Typing text hides it (the composer is no longer empty).
+        assert!(!empty_state_visible(0, "hello", false));
+        // A whitespace-only composer still counts as empty (documented
+        // decision: the same trim enter_sends/send apply, so typing spaces
+        // cannot strand the user on an empty transcript with no hint).
+        assert!(empty_state_visible(0, "   ", false));
+        // A sent message hides it (the transcript is no longer empty).
+        assert!(!empty_state_visible(2, "", false));
+        assert!(!empty_state_visible(1, "draft", false));
+    }
+
+    #[test]
+    fn empty_state_never_shows_for_an_open_session() {
+        // Issue #66 acceptance: opening an existing session never shows the
+        // block — Msg::SessionLoaded populates messages AND opens the session.
+        assert!(!empty_state_visible(3, "", true));
+        // Documented edge case: even if every message of an open session
+        // were deleted, the block stays hidden — it exists for fresh new
+        // chats only.
+        assert!(!empty_state_visible(0, "", true));
+        assert!(!empty_state_visible(0, "typed", true));
+    }
+
+    #[test]
+    fn suggestion_prefill_maps_cards_and_rejects_out_of_range() {
+        // Issue #66: every card prefills a non-empty prompt; an out-of-range
+        // index prefills nothing (the update handler then changes nothing).
+        for i in 0..SUGGESTIONS.len() {
+            let prefill = suggestion_prefill(i).expect("in-range card");
+            assert!(!prefill.trim().is_empty());
+        }
+        assert_eq!(suggestion_prefill(0), Some(SUGGESTIONS[0].1));
+        assert_eq!(suggestion_prefill(SUGGESTIONS.len()), None);
+        assert_eq!(suggestion_prefill(usize::MAX), None);
+        // Card labels are distinct so the cards are distinguishable.
+        let mut labels: Vec<&str> = SUGGESTIONS.iter().map(|(l, _)| *l).collect();
+        let count = labels.len();
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), count);
+    }
+
+    #[test]
+    fn suggestion_cards_cover_the_issue_examples() {
+        // Issue #66 names these example cards; keep the labels recognizable.
+        let labels: Vec<&str> = SUGGESTIONS.iter().map(|(l, _)| *l).collect();
+        assert!(labels.contains(&"Explain a Rust concept"));
+        assert!(labels.contains(&"Write an HTML page I can preview"));
+        assert!(labels.contains(&"Help me debug an error"));
     }
 }
