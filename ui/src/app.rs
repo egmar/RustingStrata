@@ -163,6 +163,12 @@ pub enum Msg {
     ClosePreview,
     RefreshPreview,
     OpenInBrowser,
+    /// Issue #62: "Open" action on a previewable artifact card; carries the
+    /// artifact's exact code. Shares the [`open_html_in_browser`] helper
+    /// with the preview toolbar's globe ([`Msg::OpenInBrowser`]) but does
+    /// NOT read the preview pane's content, so it works while the pane is
+    /// black (issue #1 WebView2 stall).
+    OpenArtifactInBrowser(String),
     /// Issue #58: Copy button on a code block card or artifact card; writes
     /// the raw block text (no fences) to the Windows clipboard. The text
     /// travels inside the message so the side effect stays in `update`, out
@@ -472,6 +478,7 @@ fn describe(m: &Msg) -> String {
         Msg::ClosePreview => "close-preview".into(),
         Msg::RefreshPreview => "refresh-preview".into(),
         Msg::OpenInBrowser => "open-in-browser".into(),
+        Msg::OpenArtifactInBrowser(_) => "open-artifact-in-browser".into(),
         // The copied text is deliberately not logged.
         Msg::CopyCode(_) => "copy-code".into(),
         Msg::CopyMessage(i) => format!("copy-message {i}"),
@@ -774,6 +781,28 @@ fn retry_offered(
 /// matches the saved message byte-for-byte. Pure, unit-tested below.
 fn copy_text_for(m: &UiMessage) -> &str {
     &m.content
+}
+
+/// Issue #62: shared "open in browser" helper for the preview pane
+/// toolbar's globe ([`Msg::OpenInBrowser`]) and the artifact card's Open
+/// action ([`Msg::OpenArtifactInBrowser`]). Writes `html` to a temp file
+/// and asks the shell to open it with the default browser.
+///
+/// LIMITATION (issue #63's scope, deliberately NOT fixed here): the temp
+/// file name is FIXED (`strata-preview.html`), so a second open overwrites
+/// the file a still-open browser tab may be reading. Unique temp names are
+/// tracked in issue #63.
+fn open_html_in_browser(html: &str) -> Result<(), String> {
+    let path = std::env::temp_dir().join("strata-preview.html");
+    std::fs::write(&path, html).map_err(|e| format!("writing preview: {e}"))?;
+    std::process::Command::new("cmd")
+        .arg("/c")
+        .arg("start")
+        .arg("")
+        .arg(&path)
+        .spawn()
+        .map_err(|e| format!("opening browser: {e}"))?;
+    Ok(())
 }
 
 /// Issue #65: whether the Regenerate button is offered on the message at
@@ -2115,18 +2144,22 @@ impl Component for Root {
                 if self.preview_html.is_empty() {
                     return;
                 }
-                let path = std::env::temp_dir().join("strata-preview.html");
-                if let Err(e) = std::fs::write(&path, &self.preview_html) {
-                    self.error = Some(format!("writing preview: {e}"));
+                // Issue #62: shared with the artifact card's Open action.
+                if let Err(e) = open_html_in_browser(&self.preview_html) {
+                    self.error = Some(e);
                     return;
                 }
-                let _ = std::process::Command::new("cmd")
-                    .arg("/c")
-                    .arg("start")
-                    .arg("")
-                    .arg(&path)
-                    .spawn();
                 log_event("open-in-browser");
+            }
+            Msg::OpenArtifactInBrowser(code) => {
+                // Issue #62: card action — opens THIS artifact's code, not
+                // the preview pane's content, so it works while the pane is
+                // black (issue #1). Fixed temp file name: issue #63's scope.
+                if let Err(e) = open_html_in_browser(&code) {
+                    self.error = Some(e);
+                    return;
+                }
+                log_event("open-artifact-in-browser");
             }
             Msg::CopyCode(code) => {
                 // Issue #58: the clipboard side effect lives here in the
@@ -4026,7 +4059,9 @@ impl Root {
                 )),
         );
         // Issue #58: artifact cards get a Copy button too, next to Preview,
-        // so every fenced block can be copied.
+        // so every fenced block can be copied. Issue #62: previewable cards
+        // also get an Open action sharing the preview toolbar's
+        // open-in-browser helper (fixed temp file name is issue #63's scope).
         let copy = {
             let code = code.clone();
             theme::secondary_button(
@@ -4035,18 +4070,36 @@ impl Root {
             )
         };
         let action = if previewable {
-            hrow(
-                8.0,
-                vec![
-                    copy,
-                    theme::secondary_button(
-                        theme::text("Preview", 13.0, theme::INK, FontWeight::SEMI_BOLD),
-                        context.callback(move |()| {
-                            Msg::PreviewArtifact(title.clone(), code.clone())
-                        }),
+            let preview = {
+                let title = title.clone();
+                let code = code.clone();
+                theme::secondary_button(
+                    theme::text("Preview", 13.0, theme::INK, FontWeight::SEMI_BOLD),
+                    context.callback(move |()| {
+                        Msg::PreviewArtifact(title.clone(), code.clone())
+                    }),
+                )
+            };
+            let open = {
+                let code = code.clone();
+                theme::secondary_button(
+                    hrow(
+                        6.0,
+                        vec![
+                            View::from(
+                                FontIcon::new()
+                                    .glyph("\u{E774}")
+                                    .font_size(13.0)
+                                    .foreground(theme::INK)
+                                    .vertical_alignment(VerticalAlignment::Center),
+                            ),
+                            theme::text("Open", 13.0, theme::INK, FontWeight::SEMI_BOLD),
+                        ],
                     ),
-                ],
-            )
+                    context.callback(move |()| Msg::OpenArtifactInBrowser(code.clone())),
+                )
+            };
+            hrow(8.0, vec![copy, preview, open])
         } else {
             copy
         };
