@@ -22,7 +22,7 @@ use crate::engine::{
     SessionNode, SessionSummary, SharedBus,
 };
 use crate::markdown::{self, Block, InlineText};
-use crate::preview::Preview;
+use crate::preview::{advance_notice, Preview};
 use crate::theme;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -392,6 +392,15 @@ pub struct Root {
     /// Title and HTML of the page shown in the preview pane.
     preview_title: String,
     preview_html: String,
+    /// Issue #63: when the current pane-open session started (the first
+    /// Preview click that opened the pane); drives the stalled-init fallback
+    /// notice threshold. None while no preview is open.
+    preview_opened_at: Option<Instant>,
+    /// Issue #63: whether the stalled-init fallback notice is showing inside
+    /// the pane. Advanced on every poll tick by [`advance_notice`] (pure,
+    /// unit-tested in `crate::preview`); the WebView2 init/retry mechanism
+    /// itself is untouched (issue #1).
+    preview_notice_shown: bool,
     /// Composer sampling preset index into [`PRESETS`].
     preset: usize,
     /// Transcript auto-scroll (issue #53): follow state, metrics observation
@@ -784,16 +793,18 @@ fn copy_text_for(m: &UiMessage) -> &str {
 }
 
 /// Issue #62: shared "open in browser" helper for the preview pane
-/// toolbar's globe ([`Msg::OpenInBrowser`]) and the artifact card's Open
-/// action ([`Msg::OpenArtifactInBrowser`]). Writes `html` to a temp file
+/// toolbar's globe ([`Msg::OpenInBrowser`]), the artifact card's Open
+/// action ([`Msg::OpenArtifactInBrowser`]) and the preview pane's
+/// stalled-init fallback notice (issue #63). Writes `html` to a temp file
 /// and asks the shell to open it with the default browser.
 ///
-/// LIMITATION (issue #63's scope, deliberately NOT fixed here): the temp
-/// file name is FIXED (`strata-preview.html`), so a second open overwrites
-/// the file a still-open browser tab may be reading. Unique temp names are
-/// tracked in issue #63.
+/// Issue #63: the temp file name is unique per artifact CONTENT
+/// ([`preview_temp_path`]), so the browser fallback never clobbers a
+/// previous artifact's still-open file. Re-opening identical content reuses
+/// the same file — the bytes would be identical anyway (documented
+/// decision).
 fn open_html_in_browser(html: &str) -> Result<(), String> {
-    let path = std::env::temp_dir().join("strata-preview.html");
+    let path = preview_temp_path(html);
     std::fs::write(&path, html).map_err(|e| format!("writing preview: {e}"))?;
     std::process::Command::new("cmd")
         .arg("/c")
@@ -803,6 +814,38 @@ fn open_html_in_browser(html: &str) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("opening browser: {e}"))?;
     Ok(())
+}
+
+/// Issue #63(b): the temp file for an artifact's HTML,
+/// `%TEMP%\strata-preview-<hash>.html`. Same content always maps to the
+/// same path (stable FNV-1a hash, so re-opens are idempotent); distinct
+/// content maps to distinct paths. Pure given the directory — see
+/// [`preview_temp_path_in`], unit-tested below.
+fn preview_temp_path(html: &str) -> std::path::PathBuf {
+    preview_temp_path_in(&std::env::temp_dir(), html)
+}
+
+/// Issue #63(b): pure core of [`preview_temp_path`] — the directory is a
+/// parameter so the naming scheme is unit-testable without touching the
+/// real temp dir.
+fn preview_temp_path_in(dir: &std::path::Path, html: &str) -> std::path::PathBuf {
+    dir.join(format!(
+        "strata-preview-{:016x}.html",
+        fnv1a64(html.as_bytes())
+    ))
+}
+
+/// FNV-1a 64-bit hash (offset basis 0xcbf29ce484222325, prime
+/// 0x100000001b3) over the UTF-8 bytes. Pure and stable across runs and
+/// platforms; used for the issue #63 temp-file names. Collisions are
+/// theoretically possible but require deliberately crafted content.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
 }
 
 /// Issue #65: whether the Regenerate button is offered on the message at
@@ -1709,6 +1752,8 @@ impl Component for Root {
             preview: Preview::new(Rc::new(|s: String| log_event(&s))),
             preview_title: String::new(),
             preview_html: String::new(),
+            preview_opened_at: None,
+            preview_notice_shown: false,
             preset: 0,
             transcript_scroll: TranscriptScroll::new(),
         }
@@ -2018,6 +2063,8 @@ impl Component for Root {
                     self.composer.clear();
                     self.preview_title.clear();
                     self.preview_html.clear();
+                    self.preview_opened_at = None;
+                    self.preview_notice_shown = false;
                     self.page = Page::Chat;
                     self.status = "new session".into();
                     self.transcript_scroll.reset();
@@ -2125,6 +2172,14 @@ impl Component for Root {
                 }
             },
             Msg::PreviewArtifact(title, html) => {
+                // Issue #63: a fresh pane-open session starts the fallback
+                // notice clock only when the pane was closed; switching
+                // artifacts while open keeps the original click time (the
+                // stall, if any, predates the switch).
+                if self.preview_html.is_empty() {
+                    self.preview_opened_at = Some(Instant::now());
+                    self.preview_notice_shown = false;
+                }
                 self.preview_title = title;
                 self.preview_html = html.clone();
                 self.preview.show(&html);
@@ -2133,6 +2188,10 @@ impl Component for Root {
             Msg::ClosePreview => {
                 self.preview_title.clear();
                 self.preview_html.clear();
+                // Issue #63: closing the pane dismisses the notice and its
+                // clock.
+                self.preview_opened_at = None;
+                self.preview_notice_shown = false;
             }
             Msg::RefreshPreview => {
                 if !self.preview_html.is_empty() {
@@ -2154,7 +2213,8 @@ impl Component for Root {
             Msg::OpenArtifactInBrowser(code) => {
                 // Issue #62: card action — opens THIS artifact's code, not
                 // the preview pane's content, so it works while the pane is
-                // black (issue #1). Fixed temp file name: issue #63's scope.
+                // black (issue #1). Issue #63: unique temp file per artifact
+                // content via the shared helper.
                 if let Err(e) = open_html_in_browser(&code) {
                     self.error = Some(e);
                     return;
@@ -2554,6 +2614,10 @@ impl Root {
                                 log_event(&format!("selftest: preview {}", a.title()));
                                 self.preview_title = a.title();
                                 self.preview_html = a.code.clone();
+                                // Issue #63: the selftest opens the pane the
+                                // same way a Preview click does.
+                                self.preview_opened_at = Some(Instant::now());
+                                self.preview_notice_shown = false;
                                 self.preview.show(&a.code);
                             }
                             None => log_event("selftest: no previewable artifact in reply"),
@@ -2595,6 +2659,21 @@ impl Root {
             self.error = Some(e);
         }
         self.preview.poll();
+        // Issue #63: advance the stalled-init fallback notice (UX around
+        // issue #1; the init/retry mechanism itself is untouched). Pure
+        // transition, unit-tested in crate::preview. The 100 ms poll tick
+        // re-renders, so the notice appears within a tick of the threshold.
+        let pane_open = !self.preview_html.is_empty();
+        let notice_elapsed = self
+            .preview_opened_at
+            .map(|at| at.elapsed())
+            .unwrap_or_default();
+        self.preview_notice_shown = advance_notice(
+            self.preview_notice_shown,
+            pane_open,
+            self.preview.is_ready(),
+            notice_elapsed,
+        );
         self.transcript_scroll.poll();
         self.poll_timer = Some(context.set_local_timeout(POLL_INTERVAL, || Msg::Poll));
 
@@ -2640,6 +2719,8 @@ impl Root {
             self.messages.clear();
             self.preview_title.clear();
             self.preview_html.clear();
+            self.preview_opened_at = None;
+            self.preview_notice_shown = false;
         }
         let engine2 = engine.clone();
         context.spawn_background(move |_| match engine.delete_session(&id) {
@@ -3448,16 +3529,89 @@ impl Root {
                         .children((cell(title, 0), cell(buttons, 1))),
                 )),
         );
+        // Issue #63: while WebView2 init is stalled (issue #1 — NOT fixed
+        // here) past the user-facing threshold, an inline notice covers the
+        // black pane and promotes Open in browser. The WebView2 stays
+        // MOUNTED underneath (appended sibling in the same grid cell, so
+        // reactor's reconciliation leaves its element untouched) and the
+        // background init retry keeps running — the notice dismisses itself
+        // when init succeeds.
+        let mut body = vec![
+            cell_at(toolbar, 0, 0),
+            cell_at(
+                View::from(WebView2::new().element_ref(self.preview.element_ref())),
+                1,
+                0,
+            ),
+        ];
+        if self.preview_notice_shown {
+            body.push(cell_at(self.preview_notice(context), 1, 0));
+        }
         View::from(
             Grid::new()
                 .rows([GridLength::Auto, GridLength::Star(1.0)])
-                .children((
-                    cell_at(toolbar, 0, 0),
-                    cell_at(
-                        View::from(WebView2::new().element_ref(self.preview.element_ref())),
-                        1,
-                        0,
-                    ),
+                .children(body),
+        )
+    }
+
+    /// Issue #63: the inline fallback notice shown inside the preview pane
+    /// while WebView2 init is stalled (issue #1 — this issue deliberately
+    /// does not fix the init itself). Promotes the Open-in-browser action,
+    /// which shares the #62 helper and now writes a unique temp file per
+    /// artifact content. Rendered only while `preview_notice_shown`;
+    /// disappears when init succeeds (code-level only on machines where
+    /// init never completes — issue #1).
+    fn preview_notice(&self, context: &mut ViewContext<Self>) -> View {
+        let globe = View::from(
+            FontIcon::new()
+                .glyph("\u{E774}")
+                .font_size(14.0)
+                .foreground(theme::ACCENT_INK)
+                .vertical_alignment(VerticalAlignment::Center),
+        );
+        View::from(
+            Border::new()
+                .background(theme::SURFACE)
+                .padding(Thickness::new(24.0, 24.0, 24.0, 24.0))
+                .content(View::from(
+                    StackPanel::new()
+                        .spacing(12.0)
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .children(vec![
+                            theme::text(
+                                "Live preview unavailable on this system",
+                                15.0,
+                                theme::INK,
+                                FontWeight::SEMI_BOLD,
+                            ),
+                            View::from(
+                                TextBlock::new()
+                                    .text(
+                                        "WebView2 initialization has not completed (known issue #1). \
+                                         Use Open in browser to view this artifact.",
+                                    )
+                                    .font_size(13.0)
+                                    .foreground(theme::INK_SOFT)
+                                    .text_wrapping(TextWrapping::Wrap)
+                                    .text_alignment(TextAlignment::Center),
+                            ),
+                            theme::primary_button(
+                                hrow(
+                                    6.0,
+                                    vec![
+                                        globe,
+                                        theme::text(
+                                            "Open in browser",
+                                            13.0,
+                                            theme::ACCENT_INK,
+                                            FontWeight::SEMI_BOLD,
+                                        ),
+                                    ],
+                                ),
+                                context.message(Msg::OpenInBrowser),
+                            ),
+                        ]),
                 )),
         )
     }
@@ -4061,7 +4215,8 @@ impl Root {
         // Issue #58: artifact cards get a Copy button too, next to Preview,
         // so every fenced block can be copied. Issue #62: previewable cards
         // also get an Open action sharing the preview toolbar's
-        // open-in-browser helper (fixed temp file name is issue #63's scope).
+        // open-in-browser helper (issue #63: unique temp file per artifact
+        // content).
         let copy = {
             let code = code.clone();
             theme::secondary_button(
@@ -5259,6 +5414,50 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temp_path_is_unique_per_distinct_content() {
+        // Issue #63(b) acceptance: two different artifacts opened in the
+        // browser produce two different temp files, both intact.
+        let dir = std::path::Path::new("C:/temp");
+        let a = preview_temp_path_in(dir, "<html><title>One</title></html>");
+        let b = preview_temp_path_in(dir, "<html><title>Two</title></html>");
+        assert_ne!(a, b);
+        assert_ne!(a.file_name(), b.file_name());
+        assert!(a.starts_with(dir));
+        assert!(b.starts_with(dir));
+    }
+
+    #[test]
+    fn temp_path_is_stable_for_identical_content() {
+        // Documented decision: same input → same path (the file's bytes
+        // would be identical anyway, so re-opening clobbers nothing).
+        let dir = std::path::Path::new("C:/temp");
+        let html = "<html><title>Same</title></html>";
+        assert_eq!(preview_temp_path_in(dir, html), preview_temp_path_in(dir, html));
+    }
+
+    #[test]
+    fn temp_path_name_carries_the_content_hash() {
+        let dir = std::path::Path::new("C:/temp");
+        let path = preview_temp_path_in(dir, "hello");
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert_eq!(name, format!("strata-preview-{:016x}.html", fnv1a64(b"hello")));
+        assert!(name.starts_with("strata-preview-"));
+        assert!(name.ends_with(".html"));
+        // The real helper targets the process temp dir with the same scheme.
+        let real = preview_temp_path("hello");
+        assert_eq!(real.file_name(), path.file_name());
+        assert!(real.starts_with(std::env::temp_dir()));
+    }
+
+    #[test]
+    fn fnv1a64_matches_published_test_vectors() {
+        // FNV-1a 64-bit reference vectors (stable across runs/platforms).
+        assert_eq!(fnv1a64(b""), 0xcbf29ce484222325);
+        assert_eq!(fnv1a64(b"a"), 0xaf63dc4c8601ec8c);
+        assert_eq!(fnv1a64(b"foobar"), 0x85944171f73967e8);
+    }
 
     #[test]
     fn clean_form_adopts_the_engine_reported_dir() {

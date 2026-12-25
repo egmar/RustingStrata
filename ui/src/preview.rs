@@ -43,6 +43,44 @@ unsafe trait ICoreWebView2: windows_core::IUnknown {
 /// forever.
 const INIT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Issue #63: user-facing threshold for the stalled-init fallback notice —
+/// how long the pane may stay black (WebView2 init never completing, issue
+/// #1) before the inline "use Open in browser" notice covers it. Deliberately
+/// SHORTER than [`INIT_TIMEOUT`]: the notice is UX around the stall, not a
+/// retry decision. The init/retry mechanism itself (request_core_web_view2,
+/// INIT_TIMEOUT, poll) is untouched — issue #1 remains open.
+pub const FALLBACK_NOTICE_THRESHOLD: Duration = Duration::from_secs(8);
+
+/// Issue #63(a): pure decision — should the fallback notice be showing?
+/// `elapsed_since_open` is measured from the first Preview click that opened
+/// the pane. Pure, unit-tested below.
+pub fn fallback_notice_visible(
+    preview_open: bool,
+    webview_ready: bool,
+    elapsed_since_open: Duration,
+) -> bool {
+    preview_open && !webview_ready && elapsed_since_open >= FALLBACK_NOTICE_THRESHOLD
+}
+
+/// Issue #63(c): pure state transition for the notice's shown flag, applied
+/// on every poll tick. The notice latches on once the threshold passes while
+/// init is stalled, and is dismissed the moment init succeeds
+/// (`webview_ready`) or the pane closes — init keeps retrying quietly in the
+/// background either way (issue #1's mechanism, untouched; the success path
+/// is code-level only on machines where init never completes). Pure,
+/// unit-tested below.
+pub fn advance_notice(
+    shown: bool,
+    preview_open: bool,
+    webview_ready: bool,
+    elapsed_since_open: Duration,
+) -> bool {
+    if !preview_open || webview_ready {
+        return false;
+    }
+    shown || fallback_notice_visible(preview_open, webview_ready, elapsed_since_open)
+}
+
 struct Shared {
     core: Option<ICoreWebView2>,
     /// HTML waiting for the async CoreWebView2 initialization.
@@ -116,6 +154,13 @@ impl Preview {
     /// Take a pending async error, if any (the UI surfaces it as an InfoBar).
     pub fn take_error(&self) -> Option<String> {
         self.shared.borrow_mut().last_error.take()
+    }
+
+    /// Issue #63: whether CoreWebView2 init has completed. Read-only state
+    /// for the fallback-notice UX; does not touch the init/retry mechanism
+    /// (issue #1).
+    pub fn is_ready(&self) -> bool {
+        self.shared.borrow().core.is_some()
     }
 
     fn ensure_init(&self) {
@@ -197,4 +242,84 @@ fn navigate(core: &ICoreWebView2, html: &str) -> Result<(), String> {
     let wide = windows_core::HSTRING::from(html);
     let hr = unsafe { core.NavigateToString(windows_core::PCWSTR(wide.as_ptr())) };
     hr.ok().map_err(|e| format!("NavigateToString: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn notice_threshold_is_short_and_distinct_from_the_retry_timeout() {
+        // Issue #63: the user-facing threshold sits in the 5-10 s band and
+        // well below the 30 s init retry timeout — it is UX around the
+        // stall, not a retry decision (issue #1's mechanism untouched).
+        assert!(FALLBACK_NOTICE_THRESHOLD >= Duration::from_secs(5));
+        assert!(FALLBACK_NOTICE_THRESHOLD <= Duration::from_secs(10));
+        assert!(FALLBACK_NOTICE_THRESHOLD < INIT_TIMEOUT);
+    }
+
+    #[test]
+    fn notice_hidden_before_the_threshold() {
+        assert!(!fallback_notice_visible(
+            true,
+            false,
+            FALLBACK_NOTICE_THRESHOLD - SECOND
+        ));
+    }
+
+    #[test]
+    fn notice_visible_at_and_past_the_threshold_while_stalled() {
+        assert!(fallback_notice_visible(true, false, FALLBACK_NOTICE_THRESHOLD));
+        assert!(fallback_notice_visible(
+            true,
+            false,
+            FALLBACK_NOTICE_THRESHOLD + Duration::from_secs(60)
+        ));
+    }
+
+    #[test]
+    fn notice_never_visible_when_init_succeeded_or_pane_closed() {
+        // Init succeeded: no notice at any elapsed time (issue #63c — the
+        // pane renders the artifact instead).
+        assert!(!fallback_notice_visible(true, true, Duration::from_secs(3600)));
+        // No pane open: nothing to notice about.
+        assert!(!fallback_notice_visible(false, false, Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn notice_latches_on_once_the_threshold_passes() {
+        // advance_notice keeps the notice shown on later ticks even though
+        // each tick re-derives visibility from the elapsed time.
+        let mut shown = false;
+        shown = advance_notice(shown, true, false, FALLBACK_NOTICE_THRESHOLD - SECOND);
+        assert!(!shown);
+        shown = advance_notice(shown, true, false, FALLBACK_NOTICE_THRESHOLD);
+        assert!(shown);
+        shown = advance_notice(shown, true, false, FALLBACK_NOTICE_THRESHOLD + SECOND);
+        assert!(shown);
+    }
+
+    #[test]
+    fn notice_dismisses_when_init_succeeds() {
+        // Issue #63(c) acceptance: if init eventually succeeds, the notice
+        // disappears. Code-level only on machines where init never completes
+        // (issue #1) — this pure transition is the testable seam.
+        let shown = advance_notice(true, true, false, FALLBACK_NOTICE_THRESHOLD + SECOND);
+        assert!(shown);
+        assert!(!advance_notice(shown, true, true, FALLBACK_NOTICE_THRESHOLD + SECOND));
+        // And it stays dismissed on subsequent ticks while ready.
+        assert!(!advance_notice(false, true, true, Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn notice_dismisses_when_the_pane_closes() {
+        let shown = advance_notice(true, true, false, FALLBACK_NOTICE_THRESHOLD + SECOND);
+        assert!(shown);
+        assert!(!advance_notice(shown, false, false, FALLBACK_NOTICE_THRESHOLD + SECOND));
+        // A later pane-open session starts hidden again until its own
+        // threshold passes.
+        assert!(!advance_notice(false, true, false, SECOND));
+    }
 }
