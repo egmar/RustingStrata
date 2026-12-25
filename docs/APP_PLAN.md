@@ -2,6 +2,21 @@
 
 ## Implementation status (2026-12-20)
 
+Update 2026-12-25: **epic #4 (Chat view) landed** — all child issues #51-#67 and #80
+merged. The chat experience went from bring-up quality to the finished feature set:
+single-pass block parser keeping fenced blocks in source order (#51); Enter-to-send,
+transcript auto-scroll, sidebar relative timestamps + most-recent-first ordering
+(#52-#54); full inline markdown (bold/italic/strikethrough/code spans/links),
+lists with one nesting level, blockquotes, pipe tables as monospace grids, code
+cards with language badge + Copy (#55-#58); collapsible Thoughts sections, live
+generation indicator (elapsed + tok/s), mid-stream error recovery with incomplete
+marking + Retry (#59-#61); artifact cards with derived titles + Copy + Open-in-browser,
+preview pane fallback notice after ~8 s + unique temp files (#62-#63); sidebar
+rename, message actions Copy/Regenerate, new-chat empty state with suggestion
+cards (#64-#66); wake-load send fix with "Waking model…" state (#80); test
+coverage extraction into `blockplan.rs` + gap fills (#67, 212 tests). See the
+phase rows in the status table below. `ui/README.md` updated to match (issue #68).
+
 Update 2026-12-24: **shell redesigned to match Basalt Studio**
 (github.com/ProteusFR/Basalt-Studio — an Electron/React app whose UI adapts the
 Strata interface; the user pointed at its Model manager screen as the target
@@ -58,8 +73,14 @@ Verified live: self-test reply produced an HTML artifact, extracted, previewed
 | 4 — Settings + persistence | **Done** | `ui/src/settings.rs`: models dir, engine flags, HIP/ROCm paths, system prompt, sampling; atomic JSON save; Restart engine |
 | 0/5 — engine facade + embedded impl | **Not done** | App runs the engine as a child process (`engine/process.rs`) behind the `Engine` trait; the embedded impl is the remaining work |
 | Icon | **Done** | `ui/assets/` (SVG + PNGs + ICO, sub-agent); staged next to the exe by `ui/build.rs`, applied via `WindowVisuals::icon` |
-| Tests | **Done** | 17 tests passing (`cargo test` in `ui/`): HTTP/SSE client, chat streaming + stop against a mock server, settings persistence, session store shape |
-| Docs | **Done** | `ui/README.md` user guide |
+| Epic #4 Ph 1 — correctness & quick wins (#51-#54) | **Done** | Single-pass block parser keeps fenced blocks in source order (`blockplan.rs`); Enter-to-send + Shift+Enter newline; transcript auto-scroll with scroll-pinning (`at_bottom`/`ScrollFollow`); sidebar relative timestamps + most-recent-first ordering (`relative_time`) |
+| Epic #4 Ph 2 — rendering depth (#55-#58) | **Done** | Inline markdown: bold/italic/strikethrough/code spans/links (`markdown.rs` `inline_runs`); ordered/nested lists (one level) + blockquotes; pipe tables as monospace grids (`table_grid`, display-width aware); code cards with language badge + Copy (`blockplan.rs` `badge_label`) |
+| Epic #4 Ph 3 — streaming & reasoning UX (#59-#61) | **Done** | Collapsible Thoughts section (`ThoughtsState`, expanded-while-streaming derived default); live generation indicator (`live_indicator_text`: elapsed + tok/s); mid-stream error marks reply incomplete + Retry (`ReplyStatus::Incomplete`, additive `incomplete` node marker) |
+| Epic #4 Ph 4 — artifacts & preview (#62-#63) | **Done** | Artifact cards with derived titles (`derive_title`: first `<title>` else `preview.{ext}`) + Copy + Open-in-browser; preview fallback notice after 8 s (`FALLBACK_NOTICE_THRESHOLD`) + unique temp files per artifact |
+| Epic #4 Ph 5 — session & message management (#64-#66) | **Done** | Sidebar inline rename (pencil icon, load-edit-save via `save_session`); message actions Copy any message + Regenerate last reply (linear, replaces); new-chat empty state with 3 suggestion cards prefilling the composer |
+| Epic #4 Ph 6 — cross-cutting (#67, #80, #68) | **Done** | #67: `blockplan.rs` extraction + gap fills, 212 tests passing; #80: wake-load send fix with "Waking model…" state (~26 s wake wait tolerated); #68: this docs update (`ui/README.md` + `docs/APP_PLAN.md`) |
+| Tests | **Done** | 212 tests passing (`cargo test` in `ui/`, issue #67 audit): HTTP/SSE client, chat streaming + stop against a mock server, settings persistence, session store shape, artifact extraction/title derivation, markdown subset, block planning, app-level pure helpers (retry/incomplete, regenerate, relative timestamps, scroll pinning, thoughts state) |
+| Docs | **Done** | `ui/README.md` user guide (updated for epic #4 feature set, issue #68) |
 
 Deviations from the original plan, with reasons:
 

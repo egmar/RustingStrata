@@ -64,27 +64,48 @@ content. Colors, radii and metrics are ported from Basalt's design tokens into `
 
 - **Sidebar** (260px, collapsible to a 72px icon rail) — brand row (app icon + name + collapse
   toggle), a green **New chat** button, the **Chats** list (search toggle, click a chat to open
-  it, trash icon per row with a confirmation dialog), and a foot with the engine status card
-  (click it to open Monitor) plus **Models** / **Monitor** / **Settings** navigation. The active
-  page is highlighted.
+  it, relative timestamp per row — "5m ago", "2h ago", "yesterday" — ordered most-recent-first,
+  a pencil icon per row for inline rename, trash icon per row with a confirmation dialog), and a
+  foot with the engine status card (click it to open Monitor) plus **Models** / **Monitor** /
+  **Settings** navigation. The active page is highlighted.
 - **Header** — the page title on the left; on the right the chat model picker (Chat page) and a
   status pill (dot + model name, or "No model loaded").
 - **Chat** — user messages are emerald bubbles aligned right, assistant replies are surfaced
-  cards aligned left, rendering a markdown subset (bold, bullets, headers, code blocks);
-  reasoning/think blocks show above the reply as `thoughts: ...`. Replies with fenced
-  `html`/`svg` blocks get an **artifact card** with a **Preview** button. The composer is a
-  rounded card with a sampling preset dropdown (Default / Greedy / Balanced / Creative) and a
-  green **Send** button (becomes **Stop** while generating). The composer sends on **Enter**;
-  **Shift+Enter** inserts a newline. Enter while a reply is generating does not send (Stop stays
-  the primary action), and Enter on an empty composer does nothing (issue #52).
+  cards aligned left. Replies render a markdown subset in source order: inline formatting
+  (**bold**, *italic*, ~~strikethrough~~, `code spans`, [links](https://example.com) that open
+  in the default browser), headers, bullet/ordered lists with one nesting level, blockquotes,
+  and pipe tables rendered as monospace aligned grids. Fenced code blocks render in place as
+  **code cards** with a language badge and a **Copy** button; fenced `html`/`svg` blocks render
+  as **artifact cards** with a derived title (first HTML `<title>`, else `preview.{ext}`) and
+  **Preview** / **Copy** / **Open in browser** actions. Reasoning shows above the reply as a
+  collapsible **Thoughts** section (expanded while streaming, collapsed once done, click the
+  header to toggle). While a reply streams, a live indicator shows elapsed time and running
+  tok/s; the transcript auto-scrolls to the newest content while you are at the bottom (scrolling
+  up pins the view). A mid-stream error marks the partial reply **incomplete** (muted treatment,
+  caption) with a **Retry** button that resends history through the last user message. Each
+  message has an action row: **Copy** (any message) and **Regenerate** (last assistant reply —
+  replaces it, no branching). If the engine must wake/load the model before answering, the
+  composer shows a "Waking model…" state and the send still succeeds. A fresh new chat shows an
+  empty state with **suggestion cards** that prefill the composer (review + Enter to send). The
+  composer is a rounded card with a sampling preset dropdown (Default / Greedy / Balanced /
+  Creative) and a green **Send** button (becomes **Stop** while generating). The composer sends
+  on **Enter**; **Shift+Enter** inserts a newline. Enter while a reply is generating does not
+  send (Stop stays the primary action), and Enter on an empty composer does nothing (issue #52).
 - **Preview pane** (right of the chat, opens when an artifact is previewed) — renders the
-  artifact live in WebView2 with a small toolbar (title, refresh, open-in-browser, close).
+  artifact live in WebView2 with a small toolbar (title, refresh, open-in-browser, close). While
+  #1 is open (CoreWebView2 init can stall), if init has been pending past ~8 s an inline notice
+  appears — "Live preview unavailable — open in browser" — with the globe action promoted;
+  init keeps retrying quietly so the pane comes alive if the runtime is fixed. Each artifact
+  gets a unique temp file (no more fixed `strata-preview.html` clobbering).
 - **Models** — the model library: folder card (models directory, model count, Change folder,
-  refresh) and one card row per model (icon, name, path, size, green **Load** button or a
-  "Loaded" badge).
+  refresh) and one card row per model (icon, name, path, size, a VRAM/RAM fit badge — Fits /
+  Tight / Too large — green **Load** button or a "Loaded" badge with an **Unload** action that
+  asks for confirmation).
 - **Monitor** — live engine readings as metric cards (VRAM, process memory, CPU, context,
   prompt/completion tokens, live prefill tok/s, KV in host RAM, expert cache, speculative
-  drafts), polled every ~500 ms, plus a per-slot list.
+  drafts), polled every ~500 ms, plus a **Recent requests** table (per-request prefill/decode
+  ms, finish reason; toggle to show all rows) and a structured per-slot list (context
+  progress, cache tokens, processing state, evaluated tokens).
 - **Settings** — Engine card (models folder, engine flags, HIP compiler path, ROCm path, Save
   settings / Restart engine) and Chat card (system prompt, temperature, top P, top K, max reply
   tokens).
@@ -107,10 +128,28 @@ saved, the Settings page values win.
 
 ## Known limitations
 
-- Message rendering is a markdown subset (bold, bullets, headers, code spans and
-  blocks) via `RichTextBlock` — no tables, images, or math yet
+- Message rendering is a markdown subset via `RichTextBlock` — no images or math
   (see `docs/APP_PLAN.md`). HTML/SVG *artifacts* render live in the preview
   column via WebView2.
+- Inline `code spans` render **bold with their backticks retained**: reactor
+  0.101's `RichTextRun` exposes no monospace/font-family lever, so the
+  backticks are the unambiguous "this is code" signal (issue #55).
+- Blocks containing a link render with **text selection disabled** — WinUI
+  hyperlinks do not receive clicks while `RichTextBlock` text selection is
+  enabled (microsoft-ui-xaml#6215 workaround, issue #55).
+- Pipe tables render as **monospace aligned grids** (Consolas, U+2502 column
+  separators). A cell wider than the column cap (`max(16, 88/columns)`)
+  overflows its column and its row wraps with misaligned continuation lines
+  in the chat bubble — wrapping is preferred over clipping since the
+  transcript scrolls vertically only (issue #57). The display-width
+  calculation handles CJK/emoji/fullwidth ranges but exotic scripts outside
+  those ranges may be off by a cell.
+- After clicking a suggestion card, the composer is prefilled but the **caret
+  resets to offset 0** — WinUI resets the caret when `Text` is set
+  programmatically and reactor 0.101 exposes no caret/selection API. Users
+  who want to append text click at the end first (or press Ctrl+End); the
+  expected flow is review + Enter, which works regardless of caret position
+  (issue #66).
 - The engine runs as a **child process** for now; in-process embedding (the `embedded` cargo
   feature / plan phase 0+5) is planned but not wired up.
 - If the app is force-killed, the engine child can survive as an orphan — close the window normally
@@ -119,8 +158,9 @@ saved, the Settings page values win.
   model at a time.
 - The WebView2 preview pane depends on reactor 0.101's `request_core_web_view2`; on this machine
   the CoreWebView2 initialization has been observed to stall (the completion never fires), so the
-  pane can stay black. "Open in browser" (globe button in the preview toolbar) always works as a
-  fallback.
+  pane can stay black (issue #1, still open). Since #63, an inline "Live preview unavailable —
+  open in browser" notice appears after ~8 s and each artifact gets a unique temp file; "Open in
+  browser" (globe button) always works as a fallback.
 
 ## Tests
 
