@@ -22,6 +22,7 @@ use crate::engine::{
     new_bus, Bus, ChatEvent, ChatMessage, Engine, Generation, ModelInfo, PollError, Session,
     SessionNode, SessionSummary, SharedBus,
 };
+use crate::history::{self, History, Metric, Sample, HISTORY_CAPACITY, SPARKLINE_COLUMNS};
 use crate::markdown::{self, Block, InlineText};
 use crate::preview::{advance_notice, Preview};
 use crate::theme;
@@ -374,6 +375,11 @@ pub struct Root {
     /// banner, stale marking and recovery.
     stats_health: PollHealth,
     slots_health: PollHealth,
+    /// Issue #17: client-side metrics history ring buffer behind the Monitor
+    /// sparklines. Sample-count FIFO, so the window duration follows the #16
+    /// cadence; cleared on engine restart and on model change; runtime only,
+    /// never persisted.
+    history: History,
     /// Issue #16: true while the user paused the stats/slots poll (Monitor
     /// page toggle). Runtime only — not persisted; the cadence choice is.
     paused: bool,
@@ -1854,6 +1860,7 @@ impl Component for Root {
             last_stats: Instant::now(),
             stats_health: PollHealth::default(),
             slots_health: PollHealth::default(),
+            history: History::new(HISTORY_CAPACITY),
             paused: false,
             poll_epoch: 0,
             engine_starting: true,
@@ -2051,8 +2058,19 @@ impl Component for Root {
                 }
                 match result {
                     Ok(v) => {
+                        // Issue #17: record the arrival in the metrics history
+                        // ring buffer before the payload moves into state.
+                        // Sampling on arrival (not on a fixed schedule) is what
+                        // makes the #16 pause freeze the sparklines with no
+                        // special case; a model change clears the buffer inside
+                        // History::push.
+                        let model = v["model"].as_str().unwrap_or("").to_string();
+                        let sample = Sample::from_stats(&v, history::now_ms());
                         self.stats = Some(v);
                         self.stats_health.record_ok(Instant::now());
+                        if self.history.push(sample, &model) {
+                            log_event("metrics history cleared: model change");
+                        }
                     }
                     Err(PollError::Unreachable(e)) => {
                         self.stats_health.record_unreachable();
@@ -2193,6 +2211,8 @@ impl Component for Root {
                     self.sessions.clear();
                     self.stats = None;
                     self.slots = None;
+                    // Issue #17: the metrics history resets with the stats.
+                    self.history.clear();
                     self.stats_health = PollHealth::default();
                     self.slots_health = PollHealth::default();
                     self.poll_epoch += 1;
@@ -5189,6 +5209,29 @@ impl Root {
         ))
     }
 
+    /// Issue #17: the sparkline row under a live gauge card — the metric's
+    /// history window rendered as block characters in one monospace
+    /// TextBlock, or None while fewer than two samples hold the metric (a
+    /// single point draws nothing meaningful). The text changes only when a
+    /// new sample arrives, so between polls the declaration is identical and
+    /// the 100 ms render tick diffs it as a no-op: no relayout beyond the
+    /// existing render loop, and a #16 pause freezes the sparkline with no
+    /// special case. Rendering approach (block-character TextBlock rather
+    /// than composed Line shapes) is documented in crate::history.
+    fn sparkline_row(&self, metric: Metric) -> Option<View> {
+        let values = self.history.series(metric);
+        if values.len() < 2 {
+            return None;
+        }
+        Some(View::from(
+            TextBlock::new()
+                .text(history::sparkline(&values, SPARKLINE_COLUMNS))
+                .font_family("Consolas")
+                .font_size(14.0)
+                .foreground(theme::ACCENT_TEXT),
+        ))
+    }
+
     fn monitor_view(&self, context: &mut ViewContext<Self>) -> View {
         // Issue #16: the subtitle reflects the effective poll state — the
         // selected cadence, or the paused freeze.
@@ -5250,13 +5293,16 @@ impl Root {
                 }
             })
         };
-        let mut metrics: Vec<(String, String, String)> = Vec::new();
+        // Issue #17: the fourth tuple field tags the cards that carry a
+        // history sparkline (VRAM used, CPU %, RSS, live prefill tok/s).
+        let mut metrics: Vec<(String, String, String, Option<Metric>)> = Vec::new();
         if let Some(s) = &self.stats {
             if let Some(vram) = s["vram"].as_array() {
                 metrics.push((
                     "VRAM".into(),
                     format!("{} / {}", gi(&vram[0]), gi(&vram[1])),
                     "used / total".into(),
+                    Some(Metric::VramUsed),
                 ));
             }
             if let Some(sys) = s.get("system") {
@@ -5265,32 +5311,42 @@ impl Root {
                         "Process memory".into(),
                         gi(&serde_json::json!(rss)),
                         "engine RSS".into(),
+                        Some(Metric::Rss),
                     ));
                 }
                 if let Some(cpu) = sys["cpu_pct"].as_f64() {
-                    metrics.push(("CPU".into(), format!("{cpu:.0}%"), "engine process".into()));
+                    metrics.push((
+                        "CPU".into(),
+                        format!("{cpu:.0}%"),
+                        "engine process".into(),
+                        Some(Metric::Cpu),
+                    ));
                 }
             }
             metrics.push((
                 "Context".into(),
                 s["ctx"].as_u64().unwrap_or(0).to_string(),
                 "tokens".into(),
+                None,
             ));
             metrics.push((
                 "Prompt tokens".into(),
                 s["prompt_tokens"].as_u64().unwrap_or(0).to_string(),
                 format!("{} cached", s["cached_tokens"].as_u64().unwrap_or(0)),
+                None,
             ));
             metrics.push((
                 "Completion tokens".into(),
                 s["completion_tokens"].as_u64().unwrap_or(0).to_string(),
                 format!("{} requests", s["requests"].as_u64().unwrap_or(0)),
+                None,
             ));
             if let Some(rate) = s["live_prefill_tok_s"].as_f64() {
                 metrics.push((
                     "Live prefill".into(),
                     format!("{rate:.0} tok/s"),
                     "current generation".into(),
+                    Some(Metric::PrefillTokS),
                 ));
             }
             if let Some(kv) = s["kv_host_bytes"].as_u64() {
@@ -5298,6 +5354,7 @@ impl Root {
                     "KV in host RAM".into(),
                     gi(&serde_json::json!(kv)),
                     "offloaded cache".into(),
+                    None,
                 ));
             }
             if let Some(e) = s["experts"].as_array() {
@@ -5305,6 +5362,7 @@ impl Root {
                     "Expert cache".into(),
                     format!("{} / {}", e[0], e[1]),
                     "hits / misses".into(),
+                    None,
                 ));
             }
             if let Some(d) = s["drafts"].as_array() {
@@ -5312,36 +5370,41 @@ impl Root {
                     "Speculative drafts".into(),
                     format!("{} / {}", d[0], d[1]),
                     "tried / accepted".into(),
+                    None,
                 ));
             }
         }
         let stats_stale = stale_marked(&self.stats_health, self.paused);
         if self.stats.is_some() {
             if metrics.is_empty() {
-                metrics.push(("Stats".into(), "—".into(), "no recognized fields".into()));
+                metrics.push(("Stats".into(), "—".into(), "no recognized fields".into(), None));
             }
             let rows = metrics.len().div_ceil(3);
             let mut cells: Vec<View> = Vec::new();
-            for (i, (label, value, sub)) in metrics.iter().enumerate() {
+            for (i, (label, value, sub, metric)) in metrics.iter().enumerate() {
                 let label_row = if stats_stale {
                     hrow(8.0, vec![theme::label(label), Self::stale_tag()])
                 } else {
                     theme::label(label)
                 };
-                let card = theme::card(vstack(
-                    10.0,
-                    vec![
-                        label_row,
-                        theme::text(
-                            value,
-                            26.0,
-                            if stats_stale { theme::INK_MUTED } else { theme::INK },
-                            FontWeight::BLACK,
-                        ),
-                        theme::text(sub, 12.0, theme::INK_MUTED, FontWeight::NORMAL),
-                    ],
-                ))
-                .opacity(if stats_stale { 0.55 } else { 1.0 });
+                let mut card_rows = vec![
+                    label_row,
+                    theme::text(
+                        value,
+                        26.0,
+                        if stats_stale { theme::INK_MUTED } else { theme::INK },
+                        FontWeight::BLACK,
+                    ),
+                    theme::text(sub, 12.0, theme::INK_MUTED, FontWeight::NORMAL),
+                ];
+                // Issue #17: sparkline of the metric over the history window.
+                if let Some(m) = metric {
+                    if let Some(spark) = self.sparkline_row(*m) {
+                        card_rows.push(spark);
+                    }
+                }
+                let card = theme::card(vstack(10.0, card_rows))
+                    .opacity(if stats_stale { 0.55 } else { 1.0 });
                 cells.push(cell_at(View::from(card), (i / 3) as i32, (i % 3) as i32));
             }
             content.push(View::from(

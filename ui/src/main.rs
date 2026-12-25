@@ -5,6 +5,7 @@ mod artifacts;
 mod blockplan;
 mod clipboard;
 mod engine;
+mod history;
 mod markdown;
 mod preview;
 mod settings;
