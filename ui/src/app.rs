@@ -1342,18 +1342,25 @@ fn prompt_progress_card(read: u64, total: u64) -> (String, String) {
 /// Extracted verbatim from monitor_view's inline assembly (behavior-preserving
 /// refactor for testability; no formatting change). Cards whose source field
 /// is absent or null are omitted; Context / Prompt tokens / Completion tokens /
-/// Busy replies always render with zero defaults, as before. The fourth tuple
-/// field tags the cards that carry a history sparkline (issue #17: VRAM used,
-/// CPU %, RSS, live prefill tok/s). Pure, unit-tested.
+/// Busy replies always render with zero defaults, as before. Issue #91: the
+/// vram / experts / drafts cards also require both array elements — a short
+/// or empty array omits the card (the direct index used to panic). The fourth
+/// tuple field tags the cards that carry a history sparkline (issue #17: VRAM
+/// used, CPU %, RSS, live prefill tok/s). Pure, unit-tested.
 fn metric_cards(stats: &serde_json::Value) -> Vec<(String, String, String, Option<Metric>)> {
     let mut metrics: Vec<(String, String, String, Option<Metric>)> = Vec::new();
     if let Some(vram) = stats["vram"].as_array() {
-        metrics.push((
-            "VRAM".into(),
-            format!("{} / {}", gi(&vram[0]), gi(&vram[1])),
-            "used / total".into(),
-            Some(Metric::VramUsed),
-        ));
+        // Issue #91: bounds-checked — the card renders only when the array
+        // has both elements (used, total); a short or empty array omits it,
+        // like a null field, instead of panicking on the direct index.
+        if let (Some(used), Some(total)) = (vram.first(), vram.get(1)) {
+            metrics.push((
+                "VRAM".into(),
+                format!("{} / {}", gi(used), gi(total)),
+                "used / total".into(),
+                Some(Metric::VramUsed),
+            ));
+        }
     }
     if let Some(sys) = stats.get("system") {
         if let Some(rss) = sys["rss"].as_u64() {
@@ -1440,20 +1447,26 @@ fn metric_cards(stats: &serde_json::Value) -> Vec<(String, String, String, Optio
         metrics.push(("KV block cache".into(), value, sub, None));
     }
     if let Some(e) = stats["experts"].as_array() {
-        metrics.push((
-            "Expert cache".into(),
-            format!("{} / {}", e[0], e[1]),
-            "hits / misses".into(),
-            None,
-        ));
+        // Issue #91: same bounds check as vram — hits / misses both present.
+        if let (Some(hits), Some(misses)) = (e.first(), e.get(1)) {
+            metrics.push((
+                "Expert cache".into(),
+                format!("{} / {}", hits, misses),
+                "hits / misses".into(),
+                None,
+            ));
+        }
     }
     if let Some(d) = stats["drafts"].as_array() {
-        metrics.push((
-            "Speculative drafts".into(),
-            format!("{} / {}", d[0], d[1]),
-            "tried / accepted".into(),
-            None,
-        ));
+        // Issue #91: same bounds check as vram — tried / accepted both present.
+        if let (Some(tried), Some(accepted)) = (d.first(), d.get(1)) {
+            metrics.push((
+                "Speculative drafts".into(),
+                format!("{} / {}", tried, accepted),
+                "tried / accepted".into(),
+                None,
+            ));
+        }
     }
     metrics
 }
@@ -8100,6 +8113,80 @@ mod tests {
         let kv = cards.iter().find(|c| c.0 == "KV block cache").expect("kv_cache present");
         assert_eq!(kv.1, "75 / 0");
         assert_eq!(kv.2, "100% hit rate");
+    }
+
+    #[test]
+    fn metric_cards_omit_the_vram_card_for_a_short_array() {
+        // Issue #91: vram[0]/vram[1] direct-indexed the optional array, so a
+        // 1-element or empty array panicked the UI. The card now renders only
+        // when both elements (used, total) are present; a short array omits
+        // it, exactly like a null/missing field.
+        let gib = 1024u64 * 1024 * 1024;
+        for stats in [
+            serde_json::json!({ "vram": [3 * gib] }),
+            serde_json::json!({ "vram": [] }),
+        ] {
+            let cards = metric_cards(&stats);
+            assert!(cards.iter().all(|c| c.0 != "VRAM"), "stats={stats}");
+        }
+        // A short vram in an otherwise full payload drops only the VRAM card.
+        let mut full = canned_stats();
+        full["vram"] = serde_json::json!([3 * gib]);
+        let cards = metric_cards(&full);
+        assert_eq!(cards.len(), 11);
+        assert!(cards.iter().all(|c| c.0 != "VRAM"));
+        // A full array still renders, unchanged.
+        let cards = metric_cards(&serde_json::json!({ "vram": [3 * gib, 8 * gib] }));
+        let vram = cards.iter().find(|c| c.0 == "VRAM").expect("full vram renders");
+        assert_eq!(vram.1, "3.0 GiB / 8.0 GiB");
+        assert_eq!(vram.2, "used / total");
+        assert_eq!(vram.3, Some(Metric::VramUsed));
+    }
+
+    #[test]
+    fn metric_cards_omit_the_expert_cache_card_for_a_short_array() {
+        // Issue #91: experts[0]/experts[1] — the same bug class as vram.
+        for stats in [
+            serde_json::json!({ "experts": [10] }),
+            serde_json::json!({ "experts": [] }),
+        ] {
+            let cards = metric_cards(&stats);
+            assert!(
+                cards.iter().all(|c| c.0 != "Expert cache"),
+                "stats={stats}"
+            );
+        }
+        let cards = metric_cards(&serde_json::json!({ "experts": [10, 2] }));
+        let e = cards
+            .iter()
+            .find(|c| c.0 == "Expert cache")
+            .expect("full experts renders");
+        assert_eq!(e.1, "10 / 2");
+        assert_eq!(e.2, "hits / misses");
+        assert_eq!(e.3, None);
+    }
+
+    #[test]
+    fn metric_cards_omit_the_speculative_drafts_card_for_a_short_array() {
+        // Issue #91: drafts[0]/drafts[1] — the same bug class as vram.
+        for stats in [
+            serde_json::json!({ "drafts": [5] }),
+            serde_json::json!({ "drafts": [] }),
+        ] {
+            let cards = metric_cards(&stats);
+            assert!(
+                cards.iter().all(|c| c.0 != "Speculative drafts"),
+                "stats={stats}"
+            );
+        }
+        let cards = metric_cards(&serde_json::json!({ "drafts": [5, 4] }));
+        let d = cards
+            .iter()
+            .find(|c| c.0 == "Speculative drafts")
+            .expect("full drafts renders");
+        assert_eq!(d.1, "5 / 4");
+        assert_eq!(d.2, "tried / accepted");
+        assert_eq!(d.3, None);
     }
 
     #[test]
