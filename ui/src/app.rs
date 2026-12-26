@@ -3800,7 +3800,7 @@ impl Root {
                         .background(theme::SURFACE)
                         .border_brush(theme::LINE)
                         .border_thickness(Thickness::uniform(1.5))
-                        .corner_radius(CornerRadius::uniform(theme::R_MD))
+                        .corner_radius(CornerRadius::uniform(theme::R_CONTROL))
                         .padding(Thickness::new(10.0, 4.0, 10.0, 4.0))
                         .on_text_changed(
                             context.callback(|t: Rc<str>| Msg::RenameText(t.to_string())),
@@ -4323,7 +4323,7 @@ impl Root {
                 .background(theme::SURFACE)
                 .border_brush(theme::LINE)
                 .border_thickness(Thickness::uniform(1.5))
-                .corner_radius(CornerRadius::uniform(theme::R_LG))
+                .corner_radius(CornerRadius::uniform(theme::R_CONTAINER))
                 .padding(Thickness::uniform(10.0))
                 .margin(Thickness::new(24.0, 0.0, 24.0, 20.0))
                 .content(vstack(8.0, vec![composer_input, composer_bar])),
@@ -4507,7 +4507,7 @@ impl Root {
                     View::from(
                         Border::new()
                             .background(Color::rgb(0x0a, 0x0c, 0x0e))
-                            .corner_radius(CornerRadius::uniform(theme::R_SM))
+                            .corner_radius(CornerRadius::uniform(theme::R_CONTAINER))
                             .margin(Thickness::new(0.0, 4.0, 0.0, 4.0))
                             .content(vstack(
                                 0.0,
@@ -4588,7 +4588,7 @@ impl Root {
                             .background(theme::SURFACE_2)
                             .border_brush(theme::LINE)
                             .border_thickness(Thickness::uniform(1.0))
-                            .corner_radius(CornerRadius::uniform(theme::R_SM))
+                            .corner_radius(CornerRadius::uniform(theme::R_CONTAINER))
                             .padding(Thickness::new(10.0, 8.0, 10.0, 8.0))
                             .margin(Thickness::new(0.0, 4.0, 0.0, 4.0))
                             .content(vstack(2.0, rows)),
@@ -4795,7 +4795,7 @@ impl Root {
                 .background(theme::SURFACE_2)
                 .border_brush(theme::LINE_SOFT)
                 .border_thickness(Thickness::uniform(1.0))
-                .corner_radius(CornerRadius::uniform(theme::R_SM))
+                .corner_radius(CornerRadius::uniform(theme::R_CONTAINER))
                 .padding(Thickness::new(4.0, 2.0, 4.0, 4.0))
                 .content(vstack(2.0, rows)),
         )
@@ -4956,7 +4956,7 @@ impl Root {
                 .background(theme::SURFACE)
                 .border_brush(theme::LINE)
                 .border_thickness(Thickness::uniform(1.0))
-                .corner_radius(CornerRadius::uniform(theme::R_MD))
+                .corner_radius(CornerRadius::uniform(theme::R_CONTAINER))
                 .padding(Thickness::new(15.0, 10.0, 15.0, 10.0))
                 .content(View::from(
                     Grid::new()
@@ -5306,7 +5306,7 @@ impl Root {
                 .background(theme::WARN_TINT)
                 .border_brush(theme::WARN)
                 .border_thickness(Thickness::uniform(1.0))
-                .corner_radius(CornerRadius::uniform(theme::R_MD))
+                .corner_radius(CornerRadius::uniform(theme::R_CONTAINER))
                 .padding(Thickness::new(14.0, 10.0, 14.0, 10.0))
                 .content(View::from(
                     Grid::new()
@@ -5910,7 +5910,7 @@ impl Root {
                     .background(theme::SURFACE)
                     .border_brush(theme::LINE)
                     .border_thickness(Thickness::uniform(1.5))
-                    .corner_radius(CornerRadius::uniform(theme::R_MD))
+                    .corner_radius(CornerRadius::uniform(theme::R_CONTROL))
                     .padding(Thickness::new(14.0, 8.0, 14.0, 8.0))
                     .on_text_changed(context.callback(move |t: Rc<str>| msg(t.to_string()))),
             )
