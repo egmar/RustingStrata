@@ -2005,6 +2005,30 @@ fn display_name(id: &str) -> (String, u32) {
     }
 }
 
+/// Issue #108 (epic #103 child 4/5, user point 7): the model label surfaced
+/// in the composer — the loaded model's display name, or "No model loaded"
+/// when nothing is resident. Same residency rule as the header status pill
+/// (issue #40): an asleep (unloaded) model is not labeled as loaded.
+fn composer_model_label(loaded_id: Option<&str>) -> String {
+    match loaded_id {
+        Some(id) => display_name(id).0,
+        None => "No model loaded".to_string(),
+    }
+}
+
+/// Issue #108 (user point 7) treatment choice, documented per the
+/// orchestrator default (comment 1921): the input placeholder carries the
+/// model label — "Message <model>…" while a model is loaded, otherwise the
+/// app name with an explicit no-model hint. The persistent model title on
+/// the control row (point 10) shows the same label, so the hint disappearing
+/// once text is typed costs nothing.
+fn composer_placeholder(loaded_id: Option<&str>) -> String {
+    match loaded_id {
+        Some(id) => format!("Message {}…", display_name(id).0),
+        None => "Message RustingStrata… (no model loaded)".to_string(),
+    }
+}
+
 /// Pixel tolerance for at-bottom detection and offset-change classification.
 const SCROLL_EPS: f64 = 2.0;
 
@@ -4400,33 +4424,57 @@ impl Root {
             transcript
         };
 
+        // Issue #108 (epic #103 child 4/5, user points 7/9/10; orchestrator
+        // default comment 1921): the composer is two rows — the input on top
+        // and a control row BELOW it carrying the dropdown, the model title
+        // and an arrow-only send button.
+        let loaded_id = self.loaded_model().map(|m| m.id.as_str());
         let send_button = if self.generating {
             theme::secondary_button(
                 theme::text("Stop", theme::FS_BODY, theme::INK, FontWeight::SEMI_BOLD),
                 context.message(Msg::Stop),
             )
         } else {
-            theme::primary_button(
-                hrow(
-                    theme::SP_8,
-                    vec![
-                        View::from(
-                            FontIcon::new()
-                                .glyph("\u{E724}")
-                                .font_size(theme::ICON_INLINE)
-                                .foreground(theme::ACCENT_INK)
-                                .vertical_alignment(VerticalAlignment::Center),
-                        ),
-                        theme::text("Send", theme::FS_BODY, theme::ACCENT_INK, FontWeight::SEMI_BOLD),
-                    ],
-                ),
-                context.message(Msg::Send),
+            // Point 9: arrow icon only, the "Send" text is removed. Built
+            // directly instead of via theme::primary_button so the explicit
+            // automation_name can be attached (issue #90 pattern: icon-only
+            // content propagates no UIA name, and send must stay UIA and
+            // keyboard reachable); primary_resources keep the accent look.
+            // The glyph is the same Segoe MDL2 Send glyph Symbol::Send maps
+            // to; FontIcon is kept because reactor 0.101's SymbolIcon
+            // exposes no font_size/foreground (#76 sizing conventions).
+            View::from(
+                Button::new()
+                    .content(View::from(
+                        FontIcon::new()
+                            .glyph("\u{E724}")
+                            .font_size(theme::ICON_INLINE)
+                            .foreground(theme::ACCENT_INK)
+                            .vertical_alignment(VerticalAlignment::Center),
+                    ))
+                    .padding(Thickness::new(theme::SP_16, 0.0, theme::SP_16, 0.0))
+                    .height(theme::H_PROMINENT)
+                    .resource_overrides(theme::primary_resources())
+                    .automation_name("Send message")
+                    .on_click(context.message(Msg::Send)),
             )
         };
         let preset_names: Vec<String> = PRESETS.iter().map(|(n, _, _)| n.to_string()).collect();
+        // Point 10 + the default: control row = [dropdown] [model title]
+        // .... [send arrow]. Fresh-grep note (HEAD 8c6343ad): this ComboBox
+        // is the sampling-preset picker (Msg::Preset over PRESETS —
+        // Default/Greedy/Balanced/Creative), NOT a model picker; the model
+        // picker (Msg::PickModel) lives in the 64px header and is out of
+        // scope here. Kept as a dropdown per the default; the automation_name
+        // makes it UIA-findable and says what the box actually is.
         let composer_bar = View::from(
             Grid::new()
-                .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
+                .columns([
+                    GridLength::Auto,
+                    GridLength::Auto,
+                    GridLength::Star(1.0),
+                    GridLength::Auto,
+                ])
                 .children((
                     cell(
                         View::from(
@@ -4435,14 +4483,31 @@ impl Root {
                                 .selected_index(Some(self.preset))
                                 .width(140.0)
                                 .vertical_alignment(VerticalAlignment::Center)
+                                .automation_name("Sampling preset")
                                 .on_selection_changed(
                                     context.callback(|i: Option<usize>| Msg::Preset(i)),
                                 ),
                         ),
                         0,
                     ),
-                    cell(View::from(TextBlock::new().text("")), 1),
-                    cell(send_button, 2),
+                    cell(
+                        View::from(
+                            TextBlock::new()
+                                .text(composer_model_label(loaded_id))
+                                .font_family(theme::FONT_UI)
+                                .font_size(theme::FS_CAPTION)
+                                .foreground(if loaded_id.is_some() {
+                                    theme::INK_SOFT
+                                } else {
+                                    theme::INK_MUTED
+                                })
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .margin(Thickness::new(theme::SP_8, 0.0, 0.0, 0.0)),
+                        ),
+                        1,
+                    ),
+                    cell(View::from(TextBlock::new().text("")), 2),
+                    cell(send_button, 3),
                 )),
         );
         // Issue #52: Enter sends, Shift+Enter inserts a newline. reactor
@@ -4472,7 +4537,9 @@ impl Root {
                 }))
                 .content(View::from(
                     TextBox::new()
-                        .placeholder_text("Message RustingStrata…")
+                        // Issue #108 (point 7): the placeholder carries the
+                        // model label — see composer_placeholder.
+                        .placeholder_text(composer_placeholder(loaded_id))
                         .accepts_return(true)
                         .text(self.composer.clone())
                         // Issue #66: focus handle so a suggestion card click
@@ -7015,6 +7082,32 @@ mod tests {
         assert_eq!(
             display_name("model-00001-of-00002.GGUF"),
             (String::from("model-00001-of-00002.GGUF"), 1)
+        );
+    }
+
+    #[test]
+    fn composer_model_label_mirrors_the_status_pill() {
+        // Issue #108: a resident model shows its display name; nothing
+        // resident shows "No model loaded" (the status pill's residency rule).
+        assert_eq!(composer_model_label(None), "No model loaded");
+        assert_eq!(composer_model_label(Some("model.gguf")), "model");
+        assert_eq!(
+            composer_model_label(Some("stem-00001-of-00002.gguf")),
+            "stem"
+        );
+    }
+
+    #[test]
+    fn composer_placeholder_carries_the_model_label() {
+        // Issue #108 point 7 treatment: the input placeholder names the
+        // loaded model, or hints explicitly when none is loaded.
+        assert_eq!(
+            composer_placeholder(None),
+            "Message RustingStrata… (no model loaded)"
+        );
+        assert_eq!(
+            composer_placeholder(Some("model.gguf")),
+            "Message model…"
         );
     }
 
