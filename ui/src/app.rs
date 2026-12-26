@@ -3516,7 +3516,7 @@ impl Root {
                                     .foreground(theme::INK)
                                     .font_weight(FontWeight::BOLD)
                                     .vertical_alignment(VerticalAlignment::Center)
-                                    .margin(Thickness::new(10.0, 0.0, 0.0, 0.0)),
+                                    .margin(Thickness::new(theme::SP_12, 0.0, 0.0, 0.0)),
                             ),
                             1,
                         ),
@@ -3526,10 +3526,10 @@ impl Root {
         };
         let brand_row = View::from(
             Border::new()
-                .height(64.0)
-                .padding(Thickness::new(if rail { 0.0 } else { 18.0 }, 0.0, 12.0, 0.0))
+                .height(theme::SP_64)
+                .padding(Thickness::new(if rail { 0.0 } else { theme::SP_20 }, 0.0, theme::SP_12, 0.0))
                 .border_brush(theme::LINE)
-                .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
+                .border_thickness(Thickness::new(0.0, 0.0, 0.0, theme::HAIRLINE))
                 .content(brand),
         );
 
@@ -3543,7 +3543,7 @@ impl Root {
             )
         } else {
             hrow(
-                8.0,
+                theme::SP_8,
                 vec![
                     View::from(
                         SymbolIcon::new()
@@ -3557,8 +3557,8 @@ impl Root {
         let new_chat = View::from(
             Button::new()
                 .content(new_chat_content)
-                .height(if rail { 44.0 } else { 42.0 })
-                .padding(Thickness::new(18.0, 0.0, 18.0, 0.0))
+                .height(theme::H_PROMINENT)
+                .padding(Thickness::new(theme::SP_20, 0.0, theme::SP_20, 0.0))
                 .resource_overrides(theme::primary_resources())
                 .on_click(context.message(Msg::NewSession)),
         );
@@ -3632,7 +3632,7 @@ impl Root {
                         })
                         .font_size(13.0)
                         .foreground(theme::INK_MUTED)
-                        .padding(Thickness::new(10.0, 4.0, 10.0, 4.0)),
+                        .padding(Thickness::new(theme::SP_8, theme::SP_4, theme::SP_8, theme::SP_4)),
                 ));
             }
             items.push(vstack(2.0, rows));
@@ -3640,9 +3640,9 @@ impl Root {
 
         let scroll = View::from(
             Border::new()
-                .padding(Thickness::new(12.0, 14.0, 12.0, 16.0))
+                .padding(Thickness::new(theme::SP_12, theme::SP_12, theme::SP_12, theme::SP_16))
                 .content(View::from(
-                    ScrollViewer::new().content(vstack(20.0, items)),
+                    ScrollViewer::new().content(vstack(theme::SP_20, items)),
                 )),
         );
 
@@ -3666,16 +3666,16 @@ impl Root {
         let foot_panel = View::from(
             Border::new()
                 .border_brush(theme::LINE)
-                .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
-                .padding(Thickness::new(12.0, 12.0, 12.0, 16.0))
-                .content(vstack(4.0, foot)),
+                .border_thickness(Thickness::new(0.0, theme::HAIRLINE, 0.0, 0.0))
+                .padding(Thickness::new(theme::SP_12, theme::SP_12, theme::SP_12, theme::SP_16))
+                .content(vstack(theme::SP_4, foot)),
         );
 
         View::from(
             Border::new()
                 .background(theme::SURFACE)
                 .border_brush(theme::LINE)
-                .border_thickness(Thickness::new(0.0, 0.0, 1.0, 0.0))
+                .border_thickness(Thickness::new(0.0, 0.0, theme::HAIRLINE, 0.0))
                 .content(View::from(
                     Grid::new()
                         .rows([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
@@ -3724,8 +3724,8 @@ impl Root {
         let open = View::from(
             Button::new()
                 .content(vstack(1.0, vec![title, stamp]))
-                .height(44.0)
-                .padding(Thickness::new(10.0, 0.0, 10.0, 0.0))
+                .height(theme::H_PROMINENT)
+                .padding(Thickness::new(theme::SP_8, 0.0, theme::SP_8, 0.0))
                 .horizontal_content_alignment(HorizontalAlignment::Left)
                 .resource_overrides(theme::session_resources())
                 .background(if current {
@@ -3743,8 +3743,8 @@ impl Root {
                         .symbol(Symbol::Edit)
                         .vertical_alignment(VerticalAlignment::Center),
                 ))
-                .width(28.0)
-                .height(28.0)
+                .width(theme::H_CONTROL)
+                .height(theme::H_CONTROL)
                 .padding(Thickness::uniform(0.0))
                 .resource_overrides(theme::icon_resources())
                 .vertical_alignment(VerticalAlignment::Center)
@@ -3757,8 +3757,8 @@ impl Root {
                         .symbol(Symbol::Delete)
                         .vertical_alignment(VerticalAlignment::Center),
                 ))
-                .width(28.0)
-                .height(28.0)
+                .width(theme::H_CONTROL)
+                .height(theme::H_CONTROL)
                 .padding(Thickness::uniform(0.0))
                 .resource_overrides(theme::icon_resources())
                 .vertical_alignment(VerticalAlignment::Center)
@@ -3900,7 +3900,7 @@ impl Root {
                 None => "No model loaded".to_string(),
             };
             hrow(
-                12.0,
+                theme::SP_12,
                 vec![
                     theme::dot(dot_color, 10.0),
                     vstack(
@@ -3930,12 +3930,12 @@ impl Root {
         View::from(
             Button::new()
                 .content(content)
-                .height(if rail { 44.0 } else { 60.0 })
-                .padding(Thickness::new(13.0, 0.0, 13.0, 0.0))
+                .height(if rail { theme::H_PROMINENT } else { theme::SP_64 })
+                .padding(Thickness::new(theme::SP_12, 0.0, theme::SP_12, 0.0))
                 .horizontal_content_alignment(HorizontalAlignment::Left)
                 .resource_overrides(
                     ResourceOverrides::new()
-                        .set("ControlCornerRadius", CornerRadius::uniform(13.0))
+                        .set("ControlCornerRadius", CornerRadius::uniform(theme::R_CONTAINER))
                         .set("ButtonBackground", theme::SURFACE_2)
                         .set("ButtonBackgroundPointerOver", theme::SURFACE_2)
                         .set("ButtonBackgroundPressed", theme::SURFACE_2)
@@ -3965,7 +3965,7 @@ impl Root {
             )
         } else {
             hrow(
-                12.0,
+                theme::SP_12,
                 vec![
                     View::from(
                         SymbolIcon::new()
@@ -3988,8 +3988,8 @@ impl Root {
         let button = View::from(
             Button::new()
                 .content(content)
-                .height(if rail { 44.0 } else { 39.0 })
-                .padding(Thickness::new(10.0, 0.0, 10.0, 0.0))
+                .height(theme::H_PROMINENT)
+                .padding(Thickness::new(theme::SP_8, 0.0, theme::SP_8, 0.0))
                 .horizontal_content_alignment(if rail {
                     HorizontalAlignment::Center
                 } else {
