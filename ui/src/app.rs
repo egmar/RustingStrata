@@ -3399,13 +3399,15 @@ impl Root {
         let mut right: Vec<View> = Vec::new();
         if self.page == Page::Chat && !self.models.is_empty() {
             // Display names only; the selection index still maps to the raw id.
+            // Issue #71: width 230 -> 232, the nearest Fluent 4px-grid value
+            // (the SP scale has no 230; 232 rounds up, never narrower).
             let names: Vec<String> = self.models.iter().map(|m| display_name(&m.id).0).collect();
             right.push(View::from(
                 ComboBox::new()
                     .placeholder_text("Choose model")
                     .items_source(names)
                     .selected_index(Some(self.selected))
-                    .width(230.0)
+                    .width(232.0)
                     .vertical_alignment(VerticalAlignment::Center)
                     .on_selection_changed(context.callback(|i: Option<usize>| Msg::PickModel(i))),
             ));
@@ -3424,9 +3426,9 @@ impl Root {
             Border::new()
                 .background(theme::SURFACE)
                 .border_brush(theme::LINE)
-                .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
-                .height(64.0)
-                .padding(Thickness::new(26.0, 0.0, 20.0, 0.0))
+                .border_thickness(Thickness::new(0.0, 0.0, 0.0, theme::HAIRLINE))
+                .height(theme::SP_64)
+                .padding(Thickness::new(theme::SP_24, 0.0, theme::SP_20, 0.0))
                 .content(View::from(
                     Grid::new()
                         .columns([GridLength::Star(1.0), GridLength::Auto])
@@ -3435,7 +3437,7 @@ impl Root {
                             cell(
                                 View::from(
                                     StackPanel::new()
-                                        .spacing(12.0)
+                                        .spacing(theme::SP_12)
                                         .orientation(Orientation::Horizontal)
                                         .vertical_alignment(VerticalAlignment::Center)
                                         .children(right),
@@ -3447,7 +3449,9 @@ impl Root {
         )
     }
 
-    /// Rounded status pill (`.st-pill`): dot + label.
+    /// Rounded status pill (`.st-pill`): dot + label. Issue #71 / epic O4:
+    /// height H_CONTROL (32, matches the header ComboBox row) with the fully
+    /// rounded radius kept via r_pill(height).
     fn status_pill(&self) -> View {
         let (label, color) = if self.generating && self.waiting {
             // Issue #80: the engine is still waking/loading the model.
@@ -3467,15 +3471,15 @@ impl Root {
             Border::new()
                 .background(theme::SURFACE_2)
                 .border_brush(theme::LINE)
-                .border_thickness(Thickness::uniform(1.0))
-                .corner_radius(CornerRadius::uniform(15.0))
-                .padding(Thickness::new(12.0, 0.0, 12.0, 0.0))
-                .height(30.0)
+                .border_thickness(Thickness::uniform(theme::HAIRLINE))
+                .corner_radius(CornerRadius::uniform(theme::r_pill(theme::H_CONTROL)))
+                .padding(Thickness::new(theme::SP_12, 0.0, theme::SP_12, 0.0))
+                .height(theme::H_CONTROL)
                 .vertical_alignment(VerticalAlignment::Center)
                 .content(hrow(
-                    8.0,
+                    theme::SP_8,
                     vec![
-                        theme::dot(color, 8.0),
+                        theme::dot(color, theme::SP_8),
                         theme::text(label, 13.0, theme::INK_SOFT, FontWeight::MEDIUM),
                     ],
                 )),
@@ -4032,7 +4036,7 @@ impl Root {
                 .vertical_alignment(VerticalAlignment::Center),
         );
         let buttons = hrow(
-            4.0,
+            theme::SP_4,
             vec![
                 theme::icon_button(
                     View::from(
@@ -4060,9 +4064,9 @@ impl Root {
             Border::new()
                 .background(theme::SURFACE)
                 .border_brush(theme::LINE)
-                .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
-                .height(44.0)
-                .padding(Thickness::new(14.0, 0.0, 8.0, 0.0))
+                .border_thickness(Thickness::new(0.0, 0.0, 0.0, theme::HAIRLINE))
+                .height(theme::H_PROMINENT)
+                .padding(Thickness::new(theme::SP_12, 0.0, theme::SP_8, 0.0))
                 .content(View::from(
                     Grid::new()
                         .columns([GridLength::Star(1.0), GridLength::Auto])
