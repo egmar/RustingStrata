@@ -178,6 +178,15 @@ pub enum Msg {
     /// Issue #64: pencil on a sidebar row; opens the inline rename editor
     /// for that row (refused while that chat is generating).
     AskRenameSessionAt(usize),
+    /// Issue #9: the pointer entered a sidebar session row. reactor 0.101
+    /// Buttons expose no pointer events (only `on_click`); `Border` is the
+    /// control with `on_pointer_entered`/`on_pointer_exited`, so each row is
+    /// wrapped in a transparent-background Border that reports hover here.
+    /// Carries the row's session id.
+    SessionHoverEnter(String),
+    /// Issue #9: the pointer left a sidebar session row. Carries the row's
+    /// session id so a stale leave cannot clear a newer row's hover.
+    SessionHoverLeave(String),
     /// Issue #64: the rename editor's TextBox content changed.
     RenameText(String),
     /// Issue #64: Save in the inline rename editor (Enter does the same).
@@ -430,6 +439,11 @@ pub struct Root {
     /// Keyed by id, not position, so a list refresh or #54's recency
     /// re-sort cannot redirect the edit to another row.
     renaming: Option<String>,
+    /// Issue #9: id of the sidebar session row the pointer is currently
+    /// over; drives the delete button's hover-reveal. Keyed by id, like
+    /// `renaming`, so a list re-sort cannot redirect the reveal to
+    /// another row.
+    hovered_session: Option<String>,
     /// Issue #64: the rename editor's current text.
     rename_text: String,
     /// Issue #64: inline feedback in the rename editor (rejected empty
@@ -540,6 +554,8 @@ fn describe(m: &Msg) -> String {
         Msg::ToggleChatSearch => "toggle-chat-search".into(),
         Msg::AskDeleteSessionAt(i) => format!("ask-delete-session-at {i}"),
         Msg::AskRenameSessionAt(i) => format!("ask-rename-session-at {i}"),
+        Msg::SessionHoverEnter(id) => format!("session-hover-enter {id}"),
+        Msg::SessionHoverLeave(id) => format!("session-hover-leave {id}"),
         Msg::RenameText(_) => "rename-text".into(),
         Msg::RenameCommit => "rename-commit".into(),
         Msg::RenameCancel => "rename-cancel".into(),
@@ -1804,6 +1820,25 @@ fn rename_in_list(list: &mut [SessionSummary], id: &str, title: &str) -> Option<
     Some(std::mem::replace(&mut entry.title, title.to_string()))
 }
 
+/// Issue #9: whether a sidebar session row reveals its delete button —
+/// while the pointer is over the row (hover-reveal, Basalt parity) and
+/// always on the current (open) chat's row, so the action stays reachable
+/// without a pointer (keyboard) and even if hover events were ever lost.
+/// Pure, unit-tested below.
+fn delete_revealed(hovered: Option<&str>, current: bool, id: &str) -> bool {
+    current || hovered == Some(id)
+}
+
+/// Issue #9: clear the hovered-row id on pointer leave, but only when the
+/// leave matches the row currently hovered — pointer callbacks are queued,
+/// so a leave for row A delivered after row B's enter must not clear B's
+/// hover. Pure, unit-tested below.
+fn clear_hover_if_matching(hovered: &mut Option<String>, id: &str) {
+    if hovered.as_deref() == Some(id) {
+        *hovered = None;
+    }
+}
+
 /// Issue #18: one row of the Monitor "Per-chat totals" card — a listed chat
 /// and the accumulated stats its chat JSON carries (`None` when the chat
 /// has no recorded replies yet; the card renders zeros and dash means
@@ -2179,6 +2214,7 @@ impl Component for Root {
             dialog: None,
             delete_target: None,
             renaming: None,
+            hovered_session: None,
             rename_text: String::new(),
             rename_error: None,
             preview: Preview::new(Rc::new(|s: String| log_event(&s))),
@@ -2648,6 +2684,12 @@ impl Component for Root {
                 self.renaming = Some(id);
                 self.rename_text = sum.title.clone();
                 self.rename_error = None;
+            }
+            Msg::SessionHoverEnter(id) => {
+                self.hovered_session = Some(id);
+            }
+            Msg::SessionHoverLeave(id) => {
+                clear_hover_if_matching(&mut self.hovered_session, &id);
             }
             Msg::RenameText(text) => {
                 self.rename_text = text;
@@ -3852,6 +3894,22 @@ impl Root {
                 .vertical_alignment(VerticalAlignment::Center)
                 .on_click(context.message(Msg::AskRenameSessionAt(i))),
         );
+        // Issue #9: the delete button is revealed on row hover (Basalt
+        // parity) and stays visible on the current chat's row. reactor
+        // 0.101 Buttons expose no pointer events — only `on_click` — but
+        // `Border` has `on_pointer_entered`/`on_pointer_exited`
+        // (generated_declarations.rs), natively wired to WinUI's
+        // PointerEntered/PointerExited. WinUI raises those on a
+        // hit-test-visible parent once when the pointer enters its bounds
+        // (even over a child) and does not re-fire them when moving
+        // between children, so a Border wrapping the row tracks row hover.
+        // The background must be non-null (transparent qualifies): a null
+        // background is not hit-test visible and the events never fire.
+        // The button stays in the tree at opacity 0 — stable row layout,
+        // no reflow on hover — with hit-testing disabled so it cannot be
+        // clicked while hidden.
+        let revealed =
+            delete_revealed(self.hovered_session.as_deref(), current, s.id.as_str());
         let delete = View::from(
             Button::new()
                 .content(View::from(
@@ -3864,12 +3922,31 @@ impl Root {
                 .padding(Thickness::uniform(0.0))
                 .resource_overrides(theme::icon_resources())
                 .vertical_alignment(VerticalAlignment::Center)
+                .opacity(if revealed { 1.0 } else { 0.0 })
+                .is_hit_test_visible(revealed)
                 .on_click(context.message(Msg::AskDeleteSessionAt(i))),
         );
-        View::from(
+        let row = View::from(
             Grid::new()
                 .columns([GridLength::Star(1.0), GridLength::Auto, GridLength::Auto])
                 .children((cell(open, 0), cell(rename, 1), cell(delete, 2))),
+        );
+        let enter_id = s.id.clone();
+        let leave_id = s.id.clone();
+        View::from(
+            Border::new()
+                .background(Color::transparent())
+                .on_pointer_entered(
+                    context.callback(move |_: PointerEventInfo| {
+                        Msg::SessionHoverEnter(enter_id.clone())
+                    }),
+                )
+                .on_pointer_exited(
+                    context.callback(move |_: PointerEventInfo| {
+                        Msg::SessionHoverLeave(leave_id.clone())
+                    }),
+                )
+                .content(row),
         )
     }
 
@@ -8033,6 +8110,33 @@ mod tests {
         assert_eq!(list[0].title, "a");
         assert_eq!(list[2].title, "c");
         assert_eq!(rename_in_list(&mut list, "chat9999", "x"), None);
+    }
+
+    #[test]
+    fn delete_reveals_on_the_hovered_row_and_the_current_row() {
+        // Issue #9: hover-reveal for the pointer, plus the current (open)
+        // chat's row always reveals so the action stays reachable without
+        // a pointer and even if hover events were lost.
+        assert!(delete_revealed(Some("chat0001"), false, "chat0001"));
+        assert!(delete_revealed(None, true, "chat0001"));
+        assert!(delete_revealed(Some("chat0001"), true, "chat0001"));
+        // Not hovered and not current: hidden.
+        assert!(!delete_revealed(None, false, "chat0001"));
+        assert!(!delete_revealed(Some("chat0002"), false, "chat0001"));
+    }
+
+    #[test]
+    fn hover_leave_clears_only_the_matching_row() {
+        // Issue #9: pointer callbacks are queued, so a leave for row A
+        // delivered after row B's enter must not clear B's hover.
+        let mut hovered = Some("chat0002".to_string());
+        clear_hover_if_matching(&mut hovered, "chat0001");
+        assert_eq!(hovered.as_deref(), Some("chat0002"));
+        clear_hover_if_matching(&mut hovered, "chat0002");
+        assert_eq!(hovered, None);
+        // A leave with nothing hovered is a no-op.
+        clear_hover_if_matching(&mut hovered, "chat0001");
+        assert_eq!(hovered, None);
     }
 
     #[test]
