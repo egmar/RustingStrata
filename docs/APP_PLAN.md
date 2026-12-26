@@ -68,7 +68,7 @@ Verified live: self-test reply produced an HTML artifact, extracted, previewed
 | Plan phase | Status | Evidence |
 |---|---|---|
 | 1 — UI skeleton, model picker, streaming chat, stop | **Done** | Self-test log: engine spawned, model loaded on HIP in ~16-22 s, 21/70/73-token replies streamed and finished (`finish=stop`) |
-| 2 — Dashboard (global stats + live slots) | **Done** | `/api/stats` + `/slots` polled every 500 ms; panels render model/state/VRAM/experts/KV/drafts/totals/slots |
+| 2 — Dashboard (global stats + live slots) | **Done** | `/api/stats` + `/slots` polled every 500 ms; panels render model/state/VRAM/experts/KV/drafts/totals/slots; as-built contract in [MONITORING.md](MONITORING.md) (issue #23) |
 | 3 — Session management | **Done** | Sessions stored via the engine's shared chat store HTTP API (`/api/chats`); auto-save after each reply verified on disk (`chats/chat*.json` with nodes + reasoning); list/open/delete/new wired |
 | 4 — Settings + persistence | **Done** | `ui/src/settings.rs`: models dir, engine flags, HIP/ROCm paths, system prompt, sampling; atomic JSON save; Restart engine |
 | 0/5 — engine facade + embedded impl | **Not done** | App runs the engine as a child process (`engine/process.rs`) behind the `Engine` trait; the embedded impl is the remaining work |
@@ -219,6 +219,12 @@ API — zero upstream changes). **Committed path (2025-12-20): both, flip later*
 | Per-session (chats) | per-chat accumulated tokens/timings the app records itself per request (SSE `usage`/timings or facade `Done` event), persisted as extra fields in the chat JSON via `chats::write` |
 
 Refresh: ~500 ms `set_local_timeout` timer pulling `stats()`/`slots()`; engine stays push-driven for tokens.
+
+**As-built contract (epic #3, issue #23): [MONITORING.md](MONITORING.md)** — the Monitor view's actual
+section layout, cadence options and stale/error states, and the full field-by-field contract of
+`GET /api/stats`, `GET /slots`, `GET /metrics` and `GET /api/usage` with admin gating and source
+references. The panel table above is the original design; MONITORING.md is the authoritative reference
+for what shipped.
 
 ### Session management (`views/sessions.rs`, `views/chat.rs`, `views/preview.rs`)
 
