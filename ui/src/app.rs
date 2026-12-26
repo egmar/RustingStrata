@@ -1,8 +1,8 @@
 //! The root component. Shell follows the Basalt Studio reference design
 //! (github.com/ProteusFR/Basalt-Studio, itself adapted from Strata): a
 //! full-width top bar (sidebar toggle left, chat search right) over a
-//! full-height left sidebar (Chats list + new-chat icon, engine card
-//! and page navigation) next to a main column with a 64px header (page title,
+//! full-height left sidebar (Chats list + new-chat icon and page
+//! navigation) next to a main column with a 64px header (page title,
 //! model picker, status pill) over the page content. Pages: Chat (with the
 //! artifact preview pane on the right), Models (library), Monitor, Settings.
 //!
@@ -32,8 +32,8 @@ use crate::theme;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// Issue #16: stats/slots poll cadence on pages other than Monitor — the
-/// sidebar engine card (state · backend · device) stays live at 2 s. The
-/// Monitor page itself polls at the user's selected cadence.
+/// Models page fit badges read the last stats answer, so it stays live at
+/// 2 s. The Monitor page itself polls at the user's selected cadence.
 const REDUCED_STATS_INTERVAL_MS: u64 = 2000;
 const SIDEBAR_WIDTH: f64 = 260.0;
 const RAIL_WIDTH: f64 = 72.0;
@@ -1223,8 +1223,8 @@ fn stale_marked(health: &PollHealth, paused: bool) -> bool {
 
 /// Issue #16: the stats/slots poll interval for the current UI state, in
 /// milliseconds: the user's cadence while the Monitor page is visible, the
-/// reduced cadence on any other page (the sidebar engine card only needs
-/// state/backend/device), and None while paused (no polls spawn at all). An
+/// reduced cadence on any other page (the Models fit badges read the last
+/// stats answer), and None while paused (no polls spawn at all). An
 /// out-of-range cadence (hand-edited settings.json) falls back to the
 /// default. Pure, unit-tested.
 fn stats_poll_interval_ms(page: Page, cadence_ms: u64, paused: bool) -> Option<u64> {
@@ -3411,7 +3411,7 @@ impl Root {
 
         // Issue #16: visibility-gated stats/slots poll. The user's cadence
         // while the Monitor page is visible, the reduced cadence elsewhere
-        // (the sidebar engine card only needs state/backend/device), and no
+        // (the Models fit badges read the last stats answer), and no
         // polls at all while paused. The 100 ms UI timer above is untouched,
         // and chat token streaming stays push-driven (the bus drain above).
         if let Some(interval_ms) =
@@ -3860,9 +3860,10 @@ impl Root {
                 )),
         );
 
-        // Foot: engine card + page navigation.
+        // Foot: page navigation. Issue #106 / epic #103 point 5: the engine
+        // status card is removed from the sidebar; engine status stays
+        // visible via the header status pill and the Monitor engine card.
         let mut foot: Vec<View> = Vec::new();
-        foot.push(self.engine_card(context, rail));
         // Issue #61 (QA round 1, Finding 1): a Chat nav item — after an
         // engine kill + Monitor restart the only ways back to the chat page
         // were New chat (clears the transcript) or a session row (reloads
@@ -4104,99 +4105,6 @@ impl Root {
                     cell(save, 1),
                     cell(cancel_button, 2),
                 )),
-        )
-    }
-
-    /// Engine status card at the top of the sidebar foot (`.engine`).
-    fn engine_card(&self, context: &mut ViewContext<Self>, rail: bool) -> View {
-        let online = self.engine.is_some();
-        // Failed polls tint the dot amber on every page only when the engine
-        // is not answering at all; HTTP error answers (engine reachable, e.g.
-        // slots 503 "no model loaded" while idle) leave it normal (issue #15).
-        let poll_failing = self.stats_health.unreachable > 0 || self.slots_health.unreachable > 0;
-        let dot_color = if poll_failing {
-            theme::WARN
-        } else if self.generating || self.loading || online {
-            theme::ACCENT
-        } else {
-            theme::INK_MUTED
-        };
-        let content = if rail {
-            hrow(0.0, vec![theme::dot(dot_color, 10.0)])
-        } else {
-            // Detail line follows Basalt's engine card: a short phase-style
-            // reading (state · backend · device) when stats are in, else the
-            // last status message.
-            let detail = match &self.stats {
-                Some(s) => [
-                    s["state"].as_str().unwrap_or("?"),
-                    s["backend"].as_str().unwrap_or(""),
-                    s["device"].as_str().unwrap_or(""),
-                ]
-                .into_iter()
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join(" · "),
-                None => self.status.clone(),
-            };
-            // Issue #16: while polling is paused the readings are frozen on
-            // every page; say so where the status line reads them.
-            let detail = if self.paused {
-                format!("{detail} · polls paused")
-            } else {
-                detail
-            };
-            let name = match self.loaded_model() {
-                Some(m) => m.id.clone(),
-                None => "No model loaded".to_string(),
-            };
-            hrow(
-                theme::SP_12,
-                vec![
-                    theme::dot(dot_color, 10.0),
-                    vstack(
-                        2.0,
-                        vec![
-                            View::from(
-                                TextBlock::new()
-                                    .text(name)
-                                    .font_family(theme::FONT_UI)
-                                    .font_size(theme::FS_BODY)
-                                    .foreground(theme::INK)
-                                    .font_weight(FontWeight::SEMI_BOLD)
-                                    .text_trimming(TextTrimming::CharacterEllipsis),
-                            ),
-                            View::from(
-                                TextBlock::new()
-                                    .text(detail)
-                                    .font_family(theme::FONT_UI)
-                                    .font_size(theme::FS_CAPTION)
-                                    .foreground(theme::INK_MUTED)
-                                    .text_trimming(TextTrimming::CharacterEllipsis)
-                                    .max_width(190.0),
-                            ),
-                        ],
-                    ),
-                ],
-            )
-        };
-        View::from(
-            Button::new()
-                .content(content)
-                .height(if rail { theme::H_PROMINENT } else { theme::SP_64 })
-                .padding(Thickness::new(theme::SP_12, 0.0, theme::SP_12, 0.0))
-                .horizontal_content_alignment(HorizontalAlignment::Left)
-                .resource_overrides(
-                    ResourceOverrides::new()
-                        .set("ControlCornerRadius", CornerRadius::uniform(theme::R_CONTAINER))
-                        .set("ButtonBackground", theme::SURFACE_2)
-                        .set("ButtonBackgroundPointerOver", theme::SURFACE_2)
-                        .set("ButtonBackgroundPressed", theme::SURFACE_2)
-                        .set("ButtonBorderBrush", theme::LINE)
-                        .set("ButtonBorderBrushPointerOver", theme::ACCENT)
-                        .set("ButtonBorderBrushPressed", theme::ACCENT),
-                )
-                .on_click(context.message(Msg::SetPage(Page::Monitor))),
         )
     }
 
