@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, Read};
 use std::net::TcpListener;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -17,6 +19,14 @@ const READ_TIMEOUT: Duration = Duration::from_millis(250);
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 const LOAD_TIMEOUT: Duration = Duration::from_secs(900);
 const UNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Issue #89: CREATE_NO_WINDOW — spawn the console-subsystem engine child
+/// without allocating a visible console window. Safe here because stdin is
+/// nulled and stdout/stderr are piped (the UI reads the child's log through
+/// the pipes), so the child never needs a console.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// Issue #80: after this long without a response head, tell the UI the send
 /// is still waiting on the engine (typically wake-loading a model), then
 /// re-announce every WAIT_REANNOUNCE so the wait stays visible.
@@ -82,6 +92,9 @@ impl ProcessEngine {
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
+            // Issue #89: no visible console window for the engine child.
+            #[cfg(windows)]
+            cmd.creation_flags(CREATE_NO_WINDOW);
             for (k, v) in env {
                 cmd.env(k, v);
             }
@@ -608,6 +621,26 @@ mod tests {
         assert!(port > 0);
         // Usually still bindable (the listener was dropped).
         let _ = TcpListener::bind(("127.0.0.1", port));
+    }
+
+    /// Issue #89: the engine child spawns with CREATE_NO_WINDOW on Windows so
+    /// no console window pops up on the desktop; the flag must not break the
+    /// piped stdio the UI reads the engine log through. Spawn a
+    /// console-subsystem child with the same flag and stdio setup and check
+    /// its output still arrives through the pipes.
+    #[cfg(windows)]
+    #[test]
+    fn create_no_window_child_still_pipes_output() {
+        assert_eq!(CREATE_NO_WINDOW, 0x0800_0000);
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/c", "echo issue-89-flag-check"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let out = cmd.output().expect("spawn with CREATE_NO_WINDOW");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "issue-89-flag-check");
     }
 
     #[test]
