@@ -3647,7 +3647,19 @@ impl Root {
                 .filter(|p| p.is_file())
                 .and_then(|p| Image::new().source_file(p).ok())
                 .map(|img| View::from(img.width(28.0).height(28.0)))
-                .unwrap_or_else(|| theme::text("◆", 18.0, theme::ACCENT, FontWeight::BOLD));
+                .unwrap_or_else(|| {
+                    // Issue #76: brand-mark fallback renders from Segoe Fluent
+                    // Icons (FontIcon default font family = SymbolThemeFontFamily
+                    // on Win11). U+E734 FavoriteStar (filled star) replaces the
+                    // former text diamond "◆" U+25C6 @ 18px BOLD.
+                    View::from(
+                        FontIcon::new()
+                            .glyph("\u{E734}")
+                            .font_size(theme::ICON_NAV)
+                            .foreground(theme::ACCENT)
+                            .vertical_alignment(VerticalAlignment::Center),
+                    )
+                });
             View::from(
                 Grid::new()
                     .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
@@ -4239,7 +4251,11 @@ impl Root {
                     context.message(Msg::OpenInBrowser),
                 ),
                 theme::icon_button(
-                    theme::text("×", 16.0, theme::INK_MUTED, FontWeight::NORMAL),
+                    View::from(
+                        SymbolIcon::new()
+                            .symbol(Symbol::Cancel)
+                            .vertical_alignment(VerticalAlignment::Center),
+                    ),
                     context.message(Msg::ClosePreview),
                 ),
             ],
@@ -4293,7 +4309,7 @@ impl Root {
         let globe = View::from(
             FontIcon::new()
                 .glyph("\u{E774}")
-                .font_size(14.0)
+                .font_size(theme::ICON_INLINE)
                 .foreground(theme::ACCENT_INK)
                 .vertical_alignment(VerticalAlignment::Center),
         );
@@ -4435,7 +4451,7 @@ impl Root {
                         View::from(
                             FontIcon::new()
                                 .glyph("\u{E724}")
-                                .font_size(14.0)
+                                .font_size(theme::ICON_INLINE)
                                 .foreground(theme::ACCENT_INK)
                                 .vertical_alignment(VerticalAlignment::Center),
                         ),
@@ -4967,19 +4983,20 @@ impl Root {
         let streaming =
             is_streaming_message(self.generating, self.messages.len(), index, &m.role);
         let expanded = m.thoughts.expanded(streaming);
-        // Chevron glyphs verified against the Segoe UI cmap: U+25B2/U+25BC
-        // are in segoeui.ttf; the small triangles U+25B8/U+25BE are only in
-        // Segoe UI Symbol, so they are not used.
-        let chevron = if expanded { "\u{25BC}" } else { "\u{25B2}" };
+        // Issue #76: chevrons render from Segoe Fluent Icons (FontIcon
+        // default font family = SymbolThemeFontFamily on Win11): U+E70D
+        // ChevronDown (expanded) / U+E70E ChevronUp (collapsed), replacing
+        // the former Segoe UI text triangles U+25BC/U+25B2 at 9px.
+        let chevron = if expanded { "\u{E70D}" } else { "\u{E70E}" };
         let header = View::from(
             Button::new()
                 .content(hrow(
                     6.0,
                     vec![
                         View::from(
-                            TextBlock::new()
-                                .text(chevron)
-                                .font_size(9.0)
+                            FontIcon::new()
+                                .glyph(chevron)
+                                .font_size(theme::ICON_INLINE)
                                 .foreground(theme::INK_MUTED)
                                 .vertical_alignment(VerticalAlignment::Center),
                         ),
@@ -5073,7 +5090,7 @@ impl Root {
                             View::from(
                                 FontIcon::new()
                                     .glyph("\u{E774}")
-                                    .font_size(13.0)
+                                    .font_size(theme::ICON_INLINE)
                                     .foreground(theme::INK)
                                     .vertical_alignment(VerticalAlignment::Center),
                             ),
@@ -5150,7 +5167,7 @@ impl Root {
         let folder_icon = View::from(
             FontIcon::new()
                 .glyph("\u{E8B7}")
-                .font_size(18.0)
+                .font_size(theme::ICON_NAV)
                 .foreground(theme::ACCENT_TEXT)
                 .vertical_alignment(VerticalAlignment::Center),
         );
@@ -6161,9 +6178,9 @@ impl Root {
     /// routes through here, so the handle is present in every engine state
     /// (stopped, starting, running).
     fn monitor_page(&self, content: Vec<View>, context: &mut ViewContext<Self>) -> View {
-        // Chevron glyphs as in the #59 Thoughts header (U+25B2/U+25BC are in
-        // segoeui.ttf).
-        let chevron = if self.log_drawer_open { "\u{25BC}" } else { "\u{25B2}" };
+        // Issue #76: chevrons from Segoe Fluent Icons as in the #59 Thoughts
+        // header (U+E70D ChevronDown / U+E70E ChevronUp).
+        let chevron = if self.log_drawer_open { "\u{E70D}" } else { "\u{E70E}" };
         let handle = View::from(
             Border::new()
                 .background(theme::SURFACE)
@@ -6176,9 +6193,9 @@ impl Root {
                             theme::SP_8,
                             vec![
                                 View::from(
-                                    TextBlock::new()
-                                        .text(chevron)
-                                        .font_size(9.0)
+                                    FontIcon::new()
+                                        .glyph(chevron)
+                                        .font_size(theme::ICON_INLINE)
                                         .foreground(theme::INK_MUTED)
                                         .vertical_alignment(VerticalAlignment::Center),
                                 ),

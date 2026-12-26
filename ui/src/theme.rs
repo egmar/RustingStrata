@@ -134,6 +134,16 @@ pub const FS_TITLE: f64 = 28.0;
 /// does not sit on the Segoe UI Variable ramp.
 pub const FS_CODE: f64 = 12.5;
 
+// ----- iconography (epic #2, issue #76) -----
+/// Inline icon size: 16px — icons embedded in buttons alongside text labels
+/// (Send, Open in browser, chevron toggles). Fluent 2 iconography standard.
+pub const ICON_INLINE: f64 = 16.0;
+/// Navigation and toolbar icon size: 20px — sidebar nav items, icon-only
+/// toolbar buttons, standalone card icons. Matches the WinUI SymbolIcon
+/// default (IconElement FontSize = 20), which windows-reactor 0.101 exposes
+/// no override for.
+pub const ICON_NAV: f64 = 20.0;
+
 // ----- markdown content typography (issue #75 orchestrator ruling A) -----
 /// Named exceptions to the Fluent ramp for markdown header levels, referenced
 /// by markdown.rs (Block::Header payloads) and rendered at app.rs Block::Header.
@@ -407,6 +417,13 @@ mod tests {
     fn font_families_are_the_issue_75_ruling_pins() {
         assert_eq!(FONT_UI, "Segoe UI Variable");
         assert_eq!(FONT_CODE, "Cascadia Code");
+    }
+
+    #[test]
+    fn icon_sizes_are_the_fluent_standard_16_20() {
+        // Issue #76 acceptance: icon sizes are only 16 inline / 20 nav+toolbar.
+        assert_eq!(ICON_INLINE, 16.0);
+        assert_eq!(ICON_NAV, 20.0);
     }
 
     #[test]
