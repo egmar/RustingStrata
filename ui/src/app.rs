@@ -3598,14 +3598,23 @@ impl Root {
                 cell(self.page_content(context), 0),
                 cell(self.preview_column(context), 1),
             ));
+        // Issue #102: mount the error row's content only while an error
+        // exists. The old no-error branch was an empty TextBlock whose line
+        // height (~19px) the Auto row still reserved, leaving a dead band at
+        // the bottom of every view; an Auto row with no child measures zero,
+        // so the page area now extends to the client bottom. With an error
+        // set the cell mounts and the row sizes to the InfoBar as before.
+        let mut children: Vec<View> = vec![
+            cell_at(self.header(context), 0, 0),
+            cell_at(View::from(page_area), 1, 0),
+        ];
+        if let Some(e) = &self.error {
+            children.push(cell_at(self.error_view(e, context), 2, 0));
+        }
         View::from(
             Grid::new()
                 .rows([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
-                .children((
-                    cell_at(self.header(context), 0, 0),
-                    cell_at(View::from(page_area), 1, 0),
-                    cell_at(self.error_view(context), 2, 0),
-                )),
+                .children(children),
         )
     }
 
@@ -6540,23 +6549,23 @@ impl Root {
         }
     }
 
-    fn error_view(&self, context: &mut ViewContext<Self>) -> View {
-        match &self.error {
-            Some(e) => View::from(
-                Border::new()
-                    .padding(Thickness::new(20.0, 8.0, 20.0, 8.0))
-                    .content(View::from(
-                        InfoBar::new()
-                            .title("Error")
-                            .message(e.clone())
-                            .severity(InfoBarSeverity::Error)
-                            .is_open(true)
-                            .is_closable(true)
-                            .on_closed(context.message(Msg::DismissError)),
-                    )),
-            ),
-            None => View::from(TextBlock::new().text("")),
-        }
+    /// Issue #102: called only while an error exists — main_column mounts this
+    /// cell conditionally, so there is no no-error branch anymore; the empty
+    /// TextBlock that used to reserve the Auto row's line height is gone.
+    fn error_view(&self, message: &str, context: &mut ViewContext<Self>) -> View {
+        View::from(
+            Border::new()
+                .padding(Thickness::new(20.0, 8.0, 20.0, 8.0))
+                .content(View::from(
+                    InfoBar::new()
+                        .title("Error")
+                        .message(message)
+                        .severity(InfoBarSeverity::Error)
+                        .is_open(true)
+                        .is_closable(true)
+                        .on_closed(context.message(Msg::DismissError)),
+                )),
+        )
     }
 }
 
