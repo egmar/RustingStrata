@@ -1276,6 +1276,21 @@ fn gib_label(bytes: u64) -> String {
     }
 }
 
+/// Issue #22: the Monitor's byte formatting for a stats JSON value — GiB at
+/// or above 1 GiB (one decimal), MiB below (no decimals), and an em dash for
+/// a missing or non-integer value. Extracted verbatim from monitor_view's
+/// inline `gi` closure (behavior-preserving refactor for testability; the
+/// closure's body is unchanged). Pure, unit-tested.
+fn gi(v: &serde_json::Value) -> String {
+    v.as_u64().map_or("—".into(), |b| {
+        if b >= 1073741824 {
+            format!("{:.1} GiB", b as f64 / 1073741824.0)
+        } else {
+            format!("{:.0} MiB", b as f64 / 1048576.0)
+        }
+    })
+}
+
 /// Issue #12: the Monitor's Process memory card value and subtitle. Once the
 /// engine reports the host RAM cap (`ram_cap`, populated with a model
 /// loaded) the card reads "used / cap"; before that, or when the cap is
@@ -1322,6 +1337,127 @@ fn prompt_progress_card(read: u64, total: u64) -> (String, String) {
     )
 }
 
+/// Issue #22: the Monitor's metric cards for one `GET /api/stats` payload —
+/// (label, value, subtitle, history-metric tag) per card, in display order.
+/// Extracted verbatim from monitor_view's inline assembly (behavior-preserving
+/// refactor for testability; no formatting change). Cards whose source field
+/// is absent or null are omitted; Context / Prompt tokens / Completion tokens /
+/// Busy replies always render with zero defaults, as before. The fourth tuple
+/// field tags the cards that carry a history sparkline (issue #17: VRAM used,
+/// CPU %, RSS, live prefill tok/s). Pure, unit-tested.
+fn metric_cards(stats: &serde_json::Value) -> Vec<(String, String, String, Option<Metric>)> {
+    let mut metrics: Vec<(String, String, String, Option<Metric>)> = Vec::new();
+    if let Some(vram) = stats["vram"].as_array() {
+        metrics.push((
+            "VRAM".into(),
+            format!("{} / {}", gi(&vram[0]), gi(&vram[1])),
+            "used / total".into(),
+            Some(Metric::VramUsed),
+        ));
+    }
+    if let Some(sys) = stats.get("system") {
+        if let Some(rss) = sys["rss"].as_u64() {
+            // Issue #12: "used / cap" once the engine reports the
+            // host RAM cap, plain RSS before a model loads.
+            let (value, sub) = rss_card(rss, stats["ram_cap"].as_u64());
+            metrics.push((
+                "Process memory".into(),
+                value,
+                sub,
+                Some(Metric::Rss),
+            ));
+        }
+        if let Some(cpu) = sys["cpu_pct"].as_f64() {
+            metrics.push((
+                "CPU".into(),
+                format!("{cpu:.0}%"),
+                "engine process".into(),
+                Some(Metric::Cpu),
+            ));
+        }
+    }
+    metrics.push((
+        "Context".into(),
+        stats["ctx"].as_u64().unwrap_or(0).to_string(),
+        "tokens".into(),
+        None,
+    ));
+    metrics.push((
+        "Prompt tokens".into(),
+        stats["prompt_tokens"].as_u64().unwrap_or(0).to_string(),
+        format!("{} cached", stats["cached_tokens"].as_u64().unwrap_or(0)),
+        None,
+    ));
+    metrics.push((
+        "Completion tokens".into(),
+        stats["completion_tokens"].as_u64().unwrap_or(0).to_string(),
+        format!("{} requests", stats["requests"].as_u64().unwrap_or(0)),
+        None,
+    ));
+    if let Some(rate) = stats["live_prefill_tok_s"].as_f64() {
+        metrics.push((
+            "Live prefill".into(),
+            format!("{rate:.0} tok/s"),
+            "current generation".into(),
+            Some(Metric::PrefillTokS),
+        ));
+    }
+    // Issue #12: prompt progress (read / total tokens) while a
+    // prompt prefills, next to the live prefill rate. Hidden in
+    // every other state.
+    if stats["state"].as_str() == Some("reading") {
+        let (value, sub) = prompt_progress_card(
+            stats["live_prompt_read"].as_u64().unwrap_or(0),
+            stats["live_prompt"].as_u64().unwrap_or(0),
+        );
+        metrics.push(("Prompt progress".into(), value, sub, None));
+    }
+    // Issue #12: busy replies and their live tokens. Always rendered
+    // — both read 0 while the engine is idle. No history tag: these
+    // are event-driven counters that sit at 0 between requests, so a
+    // sparkline would be flat noise rather than a trend.
+    let (value, sub) = busy_card(
+        stats["busy"].as_u64().unwrap_or(0),
+        stats["live_tokens"].as_u64().unwrap_or(0),
+    );
+    metrics.push(("Busy replies".into(), value, sub, None));
+    if let Some(kv) = stats["kv_host_bytes"].as_u64() {
+        metrics.push((
+            "KV in host RAM".into(),
+            gi(&serde_json::json!(kv)),
+            "offloaded cache".into(),
+            None,
+        ));
+    }
+    // Issue #12: block-cache hits/misses with the hit rate, next to
+    // the KV-host-bytes card. Hidden while kv_cache is null (offload
+    // off or the cache has not run yet).
+    if let Some(kv) = stats["kv_cache"].as_array() {
+        let (value, sub) = kv_cache_card(
+            kv.first().and_then(|v| v.as_u64()).unwrap_or(0),
+            kv.get(1).and_then(|v| v.as_u64()).unwrap_or(0),
+        );
+        metrics.push(("KV block cache".into(), value, sub, None));
+    }
+    if let Some(e) = stats["experts"].as_array() {
+        metrics.push((
+            "Expert cache".into(),
+            format!("{} / {}", e[0], e[1]),
+            "hits / misses".into(),
+            None,
+        ));
+    }
+    if let Some(d) = stats["drafts"].as_array() {
+        metrics.push((
+            "Speculative drafts".into(),
+            format!("{} / {}", d[0], d[1]),
+            "tried / accepted".into(),
+            None,
+        ));
+    }
+    metrics
+}
+
 /// One slot's structured reading for the Monitor slots card (issue #14),
 /// parsed from a `GET /slots` record (`SlotSnapshot` in `src/serve.rs`).
 #[derive(Debug, Clone, PartialEq)]
@@ -1349,6 +1485,29 @@ impl SlotRow {
     /// Context progress bar fill, 0.0-1.0 (issue #14).
     fn context_ratio(&self) -> f64 {
         slot_context_ratio(self.n_ctx_processed, self.n_ctx)
+    }
+}
+
+/// Issue #22: the text content of one Monitor slot row — title, busy/idle
+/// state label, and the context / cache / evaluated count strings. Extracted
+/// verbatim from slot_row_view (behavior-preserving refactor for testability;
+/// the strings are unchanged) so the row formatting is unit-testable without
+/// building reactor Views. Pure, unit-tested.
+struct SlotRowText {
+    title: String,
+    state: &'static str,
+    ctx: String,
+    cache: String,
+    eval: String,
+}
+
+fn slot_row_text(row: &SlotRow) -> SlotRowText {
+    SlotRowText {
+        title: format!("slot {}", row.id),
+        state: if row.busy { "busy" } else { "idle" },
+        ctx: format!("{}/{} ctx", row.n_ctx_processed, row.n_ctx),
+        cache: format!("cache {}", row.n_cache_tokens),
+        eval: format!("eval {}", row.n_evaluated_tokens),
     }
 }
 
@@ -1402,10 +1561,13 @@ fn slots_empty_message(state: &SlotsEmptyState) -> String {
 fn slot_row_view(row: &SlotRow) -> View {
     const TRACK_WIDTH: f64 = 160.0;
     const BAR_HEIGHT: f64 = 6.0;
-    let (dot_color, state_label, state_ink, fill_color) = if row.busy {
-        (theme::ACCENT, "busy", theme::ACCENT_TEXT, theme::ACCENT)
+    // Issue #22: the row's text content comes from slot_row_text (extracted
+    // verbatim for unit-testability; the strings are unchanged).
+    let text = slot_row_text(row);
+    let (dot_color, state_ink, fill_color) = if row.busy {
+        (theme::ACCENT, theme::ACCENT_TEXT, theme::ACCENT)
     } else {
-        (theme::INK_MUTED, "idle", theme::INK_MUTED, theme::INK_MUTED)
+        (theme::INK_MUTED, theme::INK_MUTED, theme::INK_MUTED)
     };
     let bar = View::from(
         Border::new()
@@ -1427,27 +1589,12 @@ fn slot_row_view(row: &SlotRow) -> View {
         10.0,
         vec![
             theme::dot(dot_color, 8.0),
-            theme::text(format!("slot {}", row.id), 13.0, theme::INK, FontWeight::SEMI_BOLD),
-            theme::text(state_label, 12.0, state_ink, FontWeight::MEDIUM),
+            theme::text(text.title, 13.0, theme::INK, FontWeight::SEMI_BOLD),
+            theme::text(text.state, 12.0, state_ink, FontWeight::MEDIUM),
             bar,
-            theme::text(
-                format!("{}/{} ctx", row.n_ctx_processed, row.n_ctx),
-                12.0,
-                theme::INK_SOFT,
-                FontWeight::NORMAL,
-            ),
-            theme::text(
-                format!("cache {}", row.n_cache_tokens),
-                12.0,
-                theme::INK_MUTED,
-                FontWeight::NORMAL,
-            ),
-            theme::text(
-                format!("eval {}", row.n_evaluated_tokens),
-                12.0,
-                theme::INK_MUTED,
-                FontWeight::NORMAL,
-            ),
+            theme::text(text.ctx, 12.0, theme::INK_SOFT, FontWeight::NORMAL),
+            theme::text(text.cache, 12.0, theme::INK_MUTED, FontWeight::NORMAL),
+            theme::text(text.eval, 12.0, theme::INK_MUTED, FontWeight::NORMAL),
         ],
     )
 }
@@ -5496,128 +5643,12 @@ impl Root {
             content.push(card);
         }
 
-        let gi = |v: &serde_json::Value| -> String {
-            v.as_u64().map_or("—".into(), |b| {
-                if b >= 1073741824 {
-                    format!("{:.1} GiB", b as f64 / 1073741824.0)
-                } else {
-                    format!("{:.0} MiB", b as f64 / 1048576.0)
-                }
-            })
-        };
         // Issue #17: the fourth tuple field tags the cards that carry a
         // history sparkline (VRAM used, CPU %, RSS, live prefill tok/s).
-        let mut metrics: Vec<(String, String, String, Option<Metric>)> = Vec::new();
-        if let Some(s) = &self.stats {
-            if let Some(vram) = s["vram"].as_array() {
-                metrics.push((
-                    "VRAM".into(),
-                    format!("{} / {}", gi(&vram[0]), gi(&vram[1])),
-                    "used / total".into(),
-                    Some(Metric::VramUsed),
-                ));
-            }
-            if let Some(sys) = s.get("system") {
-                if let Some(rss) = sys["rss"].as_u64() {
-                    // Issue #12: "used / cap" once the engine reports the
-                    // host RAM cap, plain RSS before a model loads.
-                    let (value, sub) = rss_card(rss, s["ram_cap"].as_u64());
-                    metrics.push((
-                        "Process memory".into(),
-                        value,
-                        sub,
-                        Some(Metric::Rss),
-                    ));
-                }
-                if let Some(cpu) = sys["cpu_pct"].as_f64() {
-                    metrics.push((
-                        "CPU".into(),
-                        format!("{cpu:.0}%"),
-                        "engine process".into(),
-                        Some(Metric::Cpu),
-                    ));
-                }
-            }
-            metrics.push((
-                "Context".into(),
-                s["ctx"].as_u64().unwrap_or(0).to_string(),
-                "tokens".into(),
-                None,
-            ));
-            metrics.push((
-                "Prompt tokens".into(),
-                s["prompt_tokens"].as_u64().unwrap_or(0).to_string(),
-                format!("{} cached", s["cached_tokens"].as_u64().unwrap_or(0)),
-                None,
-            ));
-            metrics.push((
-                "Completion tokens".into(),
-                s["completion_tokens"].as_u64().unwrap_or(0).to_string(),
-                format!("{} requests", s["requests"].as_u64().unwrap_or(0)),
-                None,
-            ));
-            if let Some(rate) = s["live_prefill_tok_s"].as_f64() {
-                metrics.push((
-                    "Live prefill".into(),
-                    format!("{rate:.0} tok/s"),
-                    "current generation".into(),
-                    Some(Metric::PrefillTokS),
-                ));
-            }
-            // Issue #12: prompt progress (read / total tokens) while a
-            // prompt prefills, next to the live prefill rate. Hidden in
-            // every other state.
-            if s["state"].as_str() == Some("reading") {
-                let (value, sub) = prompt_progress_card(
-                    s["live_prompt_read"].as_u64().unwrap_or(0),
-                    s["live_prompt"].as_u64().unwrap_or(0),
-                );
-                metrics.push(("Prompt progress".into(), value, sub, None));
-            }
-            // Issue #12: busy replies and their live tokens. Always rendered
-            // — both read 0 while the engine is idle. No history tag: these
-            // are event-driven counters that sit at 0 between requests, so a
-            // sparkline would be flat noise rather than a trend.
-            let (value, sub) = busy_card(
-                s["busy"].as_u64().unwrap_or(0),
-                s["live_tokens"].as_u64().unwrap_or(0),
-            );
-            metrics.push(("Busy replies".into(), value, sub, None));
-            if let Some(kv) = s["kv_host_bytes"].as_u64() {
-                metrics.push((
-                    "KV in host RAM".into(),
-                    gi(&serde_json::json!(kv)),
-                    "offloaded cache".into(),
-                    None,
-                ));
-            }
-            // Issue #12: block-cache hits/misses with the hit rate, next to
-            // the KV-host-bytes card. Hidden while kv_cache is null (offload
-            // off or the cache has not run yet).
-            if let Some(kv) = s["kv_cache"].as_array() {
-                let (value, sub) = kv_cache_card(
-                    kv.first().and_then(|v| v.as_u64()).unwrap_or(0),
-                    kv.get(1).and_then(|v| v.as_u64()).unwrap_or(0),
-                );
-                metrics.push(("KV block cache".into(), value, sub, None));
-            }
-            if let Some(e) = s["experts"].as_array() {
-                metrics.push((
-                    "Expert cache".into(),
-                    format!("{} / {}", e[0], e[1]),
-                    "hits / misses".into(),
-                    None,
-                ));
-            }
-            if let Some(d) = s["drafts"].as_array() {
-                metrics.push((
-                    "Speculative drafts".into(),
-                    format!("{} / {}", d[0], d[1]),
-                    "tried / accepted".into(),
-                    None,
-                ));
-            }
-        }
+        // Issue #22: the assembly lives in metric_cards (extracted verbatim
+        // from this spot for unit-testability; behavior unchanged).
+        let mut metrics: Vec<(String, String, String, Option<Metric>)> =
+            self.stats.as_ref().map_or_else(Vec::new, metric_cards);
         let stats_stale = stale_marked(&self.stats_health, self.paused);
         if self.stats.is_some() {
             if metrics.is_empty() {
@@ -7921,5 +7952,275 @@ mod tests {
         assert!(labels.contains(&"Explain a Rust concept"));
         assert!(labels.contains(&"Write an HTML page I can preview"));
         assert!(labels.contains(&"Help me debug an error"));
+    }
+
+    // ----- issue #22: Monitor view formatting, poll health, history -----
+
+    #[test]
+    fn gi_formats_mib_below_and_gib_at_the_threshold() {
+        // Issue #22: the Monitor's byte formatting thresholds (the gi()
+        // helper extracted from monitor_view's inline closure).
+        let mib = 1024u64 * 1024;
+        let gib = 1024u64 * 1024 * 1024;
+        assert_eq!(gi(&serde_json::json!(0)), "0 MiB");
+        assert_eq!(gi(&serde_json::json!(512 * mib)), "512 MiB");
+        // Just under 1 GiB still reads MiB (rounds up to 1024 MiB).
+        assert_eq!(gi(&serde_json::json!(gib - 1)), "1024 MiB");
+        // At the threshold it flips to GiB with one decimal.
+        assert_eq!(gi(&serde_json::json!(gib)), "1.0 GiB");
+        assert_eq!(gi(&serde_json::json!(gib + gib / 2)), "1.5 GiB");
+        assert_eq!(gi(&serde_json::json!(3 * gib)), "3.0 GiB");
+        assert_eq!(gi(&serde_json::json!(16 * gib)), "16.0 GiB");
+    }
+
+    #[test]
+    fn gi_renders_a_dash_for_missing_or_non_integer_values() {
+        // Issue #22: missing → "—" (null, wrong type, non-integer, negative).
+        assert_eq!(gi(&serde_json::Value::Null), "—");
+        assert_eq!(gi(&serde_json::json!("n/a")), "—");
+        assert_eq!(gi(&serde_json::json!(1.5)), "—");
+        assert_eq!(gi(&serde_json::json!(-5)), "—");
+        assert_eq!(gi(&serde_json::json!(true)), "—");
+        assert_eq!(gi(&serde_json::json!([1024])), "—");
+    }
+
+    #[test]
+    fn gib_label_boundaries_match_the_monitor_thresholds() {
+        // Issue #22: gib_label (the fit-tooltip / rss_card formatter) shares
+        // the gi() thresholds — direct boundary coverage.
+        let gib = 1024u64 * 1024 * 1024;
+        assert_eq!(gib_label(0), "0 MiB");
+        assert_eq!(gib_label(512 * 1024 * 1024), "512 MiB");
+        assert_eq!(gib_label(gib - 1), "1024 MiB");
+        assert_eq!(gib_label(gib), "1.0 GiB");
+        assert_eq!(gib_label(16 * gib), "16.0 GiB");
+    }
+
+    /// The canned `GET /api/stats` payload the mock-engine test
+    /// (engine::process::tests) serves; kept in sync with it.
+    fn canned_stats() -> serde_json::Value {
+        let gib = 1024u64 * 1024 * 1024;
+        serde_json::json!({
+            "model": "qwen4",
+            "state": "idle",
+            "vram": [3 * gib, 8 * gib],
+            "ram_cap": 16 * gib,
+            "system": { "cpu_pct": 42.4, "rss": 512 * 1024 * 1024u64 },
+            "ctx": 4096,
+            "prompt_tokens": 1200,
+            "cached_tokens": 300,
+            "completion_tokens": 800,
+            "requests": 7,
+            "live_prefill_tok_s": 600.0,
+            "busy": 0,
+            "live_tokens": 0,
+            "kv_host_bytes": 2 * gib,
+            "kv_cache": [75, 25],
+            "experts": [10, 2],
+            "drafts": [5, 4],
+        })
+    }
+
+    #[test]
+    fn metric_cards_format_every_field_of_a_full_stats_payload() {
+        // Issue #22: each card's (label, value, sub, history tag) for a
+        // fully-populated payload, in display order — exact strings.
+        let cards = metric_cards(&canned_stats());
+        let expected: Vec<(String, String, String, Option<Metric>)> = vec![
+            ("VRAM".into(), "3.0 GiB / 8.0 GiB".into(), "used / total".into(), Some(Metric::VramUsed)),
+            ("Process memory".into(), "512 MiB / 16.0 GiB".into(), "RSS / host RAM cap".into(), Some(Metric::Rss)),
+            ("CPU".into(), "42%".into(), "engine process".into(), Some(Metric::Cpu)),
+            ("Context".into(), "4096".into(), "tokens".into(), None),
+            ("Prompt tokens".into(), "1200".into(), "300 cached".into(), None),
+            ("Completion tokens".into(), "800".into(), "7 requests".into(), None),
+            ("Live prefill".into(), "600 tok/s".into(), "current generation".into(), Some(Metric::PrefillTokS)),
+            ("Busy replies".into(), "0".into(), "0 live tokens".into(), None),
+            ("KV in host RAM".into(), "2.0 GiB".into(), "offloaded cache".into(), None),
+            ("KV block cache".into(), "75 / 25".into(), "75% hit rate".into(), None),
+            ("Expert cache".into(), "10 / 2".into(), "hits / misses".into(), None),
+            ("Speculative drafts".into(), "5 / 4".into(), "tried / accepted".into(), None),
+        ];
+        assert_eq!(cards, expected);
+    }
+
+    #[test]
+    fn metric_cards_omit_null_optionals_and_zero_default_the_counters() {
+        // Issue #22: null/missing optional fields drop their cards; the
+        // always-rendered counters fall back to zero defaults. An empty
+        // object behaves identically.
+        let nulls = serde_json::json!({
+            "model": null,
+            "state": "idle",
+            "vram": null,
+            "ram_cap": null,
+            "system": null,
+            "live_prefill_tok_s": null,
+            "kv_host_bytes": null,
+            "kv_cache": null,
+            "experts": null,
+            "drafts": null,
+        });
+        let expected: Vec<(String, String, String, Option<Metric>)> = vec![
+            ("Context".into(), "0".into(), "tokens".into(), None),
+            ("Prompt tokens".into(), "0".into(), "0 cached".into(), None),
+            ("Completion tokens".into(), "0".into(), "0 requests".into(), None),
+            ("Busy replies".into(), "0".into(), "0 live tokens".into(), None),
+        ];
+        assert_eq!(metric_cards(&nulls), expected);
+        assert_eq!(metric_cards(&serde_json::json!({})), expected);
+    }
+
+    #[test]
+    fn metric_cards_show_prompt_progress_only_while_reading() {
+        // Issue #22/#12: the Prompt progress card appears only in the
+        // "reading" state, formatted read / total, between Live prefill and
+        // Busy replies; any other state hides it.
+        let mut stats = canned_stats();
+        stats["state"] = serde_json::json!("reading");
+        stats["live_prompt_read"] = serde_json::json!(128);
+        stats["live_prompt"] = serde_json::json!(512);
+        let cards = metric_cards(&stats);
+        let labels: Vec<&str> = cards.iter().map(|c| c.0.as_str()).collect();
+        let i = labels.iter().position(|l| *l == "Prompt progress").expect("reading state shows the card");
+        assert_eq!(labels[i - 1], "Live prefill");
+        assert_eq!(labels[i + 1], "Busy replies");
+        assert_eq!(cards[i].1, "128 / 512");
+        assert_eq!(cards[i].2, "prompt tokens read / total");
+        assert_eq!(cards[i].3, None);
+        // Back to idle: the card is gone again.
+        stats["state"] = serde_json::json!("idle");
+        assert!(metric_cards(&stats).iter().all(|c| c.0 != "Prompt progress"));
+    }
+
+    #[test]
+    fn metric_cards_tolerate_a_short_kv_cache_array() {
+        // Issue #22: a kv_cache array with one element reads misses as 0
+        // (the assembly's .first()/.get(1) unwrap_or(0) behavior).
+        let cards = metric_cards(&serde_json::json!({ "kv_cache": [75] }));
+        let kv = cards.iter().find(|c| c.0 == "KV block cache").expect("kv_cache present");
+        assert_eq!(kv.1, "75 / 0");
+        assert_eq!(kv.2, "100% hit rate");
+    }
+
+    #[test]
+    fn metric_cards_process_memory_without_ram_cap_reads_plain_rss() {
+        // Issue #22: ram_cap absent (no model loaded) → the Process memory
+        // card falls back to plain RSS, at the assembly level.
+        let cards = metric_cards(&serde_json::json!({
+            "system": { "cpu_pct": 10.0, "rss": 512 * 1024 * 1024u64 },
+            "ram_cap": null,
+        }));
+        let mem = cards.iter().find(|c| c.0 == "Process memory").expect("rss present");
+        assert_eq!(mem.1, "512 MiB");
+        assert_eq!(mem.2, "engine RSS");
+        assert_eq!(mem.3, Some(Metric::Rss));
+        let cpu = cards.iter().find(|c| c.0 == "CPU").expect("cpu_pct present");
+        assert_eq!(cpu.1, "10%");
+    }
+
+    #[test]
+    fn slot_row_text_formats_busy_and_idle_rows() {
+        // Issue #22: the Monitor slot row's display strings (extracted from
+        // slot_row_view): title, busy/idle label, ctx / cache / eval counts.
+        let busy = SlotRow {
+            id: 3,
+            busy: true,
+            n_ctx: 4096,
+            n_ctx_processed: 1024,
+            n_cache_tokens: 512,
+            n_evaluated_tokens: 33,
+        };
+        let t = slot_row_text(&busy);
+        assert_eq!(t.title, "slot 3");
+        assert_eq!(t.state, "busy");
+        assert_eq!(t.ctx, "1024/4096 ctx");
+        assert_eq!(t.cache, "cache 512");
+        assert_eq!(t.eval, "eval 33");
+
+        let idle = SlotRow {
+            id: 0,
+            busy: false,
+            n_ctx: 0,
+            n_ctx_processed: 0,
+            n_cache_tokens: 0,
+            n_evaluated_tokens: 0,
+        };
+        let t = slot_row_text(&idle);
+        assert_eq!(t.title, "slot 0");
+        assert_eq!(t.state, "idle");
+        assert_eq!(t.ctx, "0/0 ctx");
+        assert_eq!(t.cache, "cache 0");
+        assert_eq!(t.eval, "eval 0");
+    }
+
+    /// The canned `GET /slots` payload the mock-engine test
+    /// (engine::process::tests) serves; kept in sync with it.
+    fn canned_slots() -> serde_json::Value {
+        serde_json::json!({
+            "slots": [
+                { "id": 0, "is_processing": true, "n_ctx": 4096, "n_ctx_processed": 1024, "n_cache_tokens": 512, "n_evaluated_tokens": 33 },
+                { "id": 1, "is_processing": false, "n_ctx": 4096, "n_ctx_processed": 0, "n_cache_tokens": 0, "n_evaluated_tokens": 0 },
+            ]
+        })
+    }
+
+    #[test]
+    fn canned_slots_payload_parses_into_monitor_slot_rows() {
+        // Issue #22: the mock engine's canned /slots answer parses into the
+        // rows the Monitor renders, with their display strings and ratios.
+        let list = canned_slots();
+        let rows: Vec<SlotRow> = list["slots"].as_array().unwrap().iter().map(SlotRow::from_json).collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0],
+            SlotRow { id: 0, busy: true, n_ctx: 4096, n_ctx_processed: 1024, n_cache_tokens: 512, n_evaluated_tokens: 33 }
+        );
+        assert_eq!(rows[0].context_ratio(), 0.25);
+        let t0 = slot_row_text(&rows[0]);
+        assert_eq!(
+            (t0.title.as_str(), t0.state, t0.ctx.as_str(), t0.cache.as_str(), t0.eval.as_str()),
+            ("slot 0", "busy", "1024/4096 ctx", "cache 512", "eval 33")
+        );
+        assert_eq!(
+            rows[1],
+            SlotRow { id: 1, busy: false, n_ctx: 4096, n_ctx_processed: 0, n_cache_tokens: 0, n_evaluated_tokens: 0 }
+        );
+        assert_eq!(rows[1].context_ratio(), 0.0);
+        let t1 = slot_row_text(&rows[1]);
+        assert_eq!((t1.title.as_str(), t1.state, t1.ctx.as_str()), ("slot 1", "idle", "0/4096 ctx"));
+    }
+
+    #[test]
+    fn poll_health_on_screen_sequence_ok_failures_stale_recovery() {
+        // Issue #22 acceptance: the user-visible stale mark across the full
+        // sequence ok → 1..3 failures → stale → recovery. The existing
+        // poll_health tests assert is_stale/fields from a default state;
+        // this walks stale_marked — the predicate the Monitor view gates
+        // on — starting from a healthy ok.
+        let mut h = PollHealth::default();
+        let ok_at = Instant::now();
+        h.record_ok(ok_at);
+        assert!(!stale_marked(&h, false)); // ok: fresh
+        assert_eq!(h.last_ok, Some(ok_at));
+
+        h.record_unreachable();
+        assert!(!stale_marked(&h, false)); // 1 failure: still fresh
+        h.record_unreachable();
+        assert!(!stale_marked(&h, false)); // 2 failures: still fresh
+        h.record_unreachable();
+        assert!(stale_marked(&h, false)); // 3rd consecutive: stale
+        assert!(h.is_stale());
+        // The last success stamp survives the failures (banner aging).
+        assert_eq!(h.last_ok, Some(ok_at));
+
+        // Recovery: the next success clears the mark and restamps last_ok.
+        let recovered_at = Instant::now();
+        h.record_ok(recovered_at);
+        assert!(!stale_marked(&h, false));
+        assert!(!h.is_stale());
+        assert_eq!(h.failures, 0);
+        assert_eq!(h.unreachable, 0);
+        assert_eq!(h.last_ok, Some(recovered_at));
+        assert_eq!(h.last_http, None);
     }
 }

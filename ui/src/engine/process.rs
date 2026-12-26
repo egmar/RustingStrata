@@ -1027,4 +1027,86 @@ mod tests {
         );
         assert!(!events.iter().any(|e| matches!(e, ChatEvent::Error(_))), "{events:?}");
     }
+
+    /// Issue #22: a mock engine serving canned `GET /api/stats` and
+    /// `GET /slots` answers from one listener, dispatching on the request
+    /// path (the http.rs mock-server pattern). Asserts the parsed state the
+    /// Monitor derives from the payloads. The canned payloads are kept in
+    /// sync with app.rs's canned_stats() / canned_slots() test helpers.
+    #[test]
+    fn mock_engine_serves_canned_stats_and_slots_and_they_parse() {
+        const STATS: &str = r#"{"model":"qwen4","state":"idle","vram":[3221225472,8589934592],"ram_cap":17179869184,"system":{"cpu_pct":42.4,"rss":536870912},"ctx":4096,"prompt_tokens":1200,"cached_tokens":300,"completion_tokens":800,"requests":7,"live_prefill_tok_s":600.0,"busy":0,"live_tokens":0,"kv_host_bytes":2147483648,"kv_cache":[75,25],"experts":[10,2],"drafts":[5,4]}"#;
+        const SLOTS: &str = r#"{"slots":[{"id":0,"is_processing":true,"n_ctx":4096,"n_ctx_processed":1024,"n_cache_tokens":512,"n_evaluated_tokens":33},{"id":1,"is_processing":false,"n_ctx":4096,"n_ctx_processed":0,"n_cache_tokens":0,"n_evaluated_tokens":0}]}"#;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { break };
+                // Read the request head byte by byte (the http.rs mock
+                // pattern: a buffered reader would swallow body bytes).
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                loop {
+                    if s.read_exact(&mut byte).is_err() {
+                        break;
+                    }
+                    head.push(byte[0]);
+                    if head.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let (status, body) = if head.contains("GET /api/stats HTTP/1.1") {
+                    ("200 OK", STATS)
+                } else if head.contains("GET /slots HTTP/1.1") {
+                    ("200 OK", SLOTS)
+                } else {
+                    ("404 Not Found", r#"{"error":{"message":"unknown path"}}"#)
+                };
+                write!(
+                    s,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+
+        let engine = test_engine(addr);
+        // The Engine trait's poll methods, as the Monitor's poll spawns call them.
+        let stats = engine.stats().expect("canned /api/stats answers 200");
+        assert_eq!(stats["model"].as_str(), Some("qwen4"));
+        assert_eq!(stats["state"].as_str(), Some("idle"));
+        assert_eq!(stats["vram"][0].as_u64(), Some(3221225472)); // 3 GiB used
+        assert_eq!(stats["vram"][1].as_u64(), Some(8589934592)); // 8 GiB total
+        assert_eq!(stats["ram_cap"].as_u64(), Some(17179869184)); // 16 GiB cap
+        assert_eq!(stats["system"]["cpu_pct"].as_f64(), Some(42.4));
+        assert_eq!(stats["system"]["rss"].as_u64(), Some(536870912)); // 512 MiB
+        assert_eq!(stats["kv_cache"][0].as_u64(), Some(75));
+        assert_eq!(stats["kv_cache"][1].as_u64(), Some(25));
+        assert_eq!(stats["kv_host_bytes"].as_u64(), Some(2147483648)); // 2 GiB
+
+        // The parsed state the Monitor derives from the stats payload: the
+        // issue #17 history sample.
+        let sample = crate::history::Sample::from_stats(&stats, 7);
+        assert_eq!(sample.at_ms, 7);
+        assert_eq!(sample.vram_used_bytes, Some(3221225472));
+        assert_eq!(sample.cpu_pct, Some(42.4));
+        assert_eq!(sample.rss_bytes, Some(536870912));
+        assert_eq!(sample.prefill_tok_s, Some(600.0));
+        assert_eq!(sample.decode_tok_s, None);
+
+        let slots = engine.slots().expect("canned /slots answers 200");
+        let list = slots["slots"].as_array().expect("slots array");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["id"].as_u64(), Some(0));
+        assert_eq!(list[0]["is_processing"].as_bool(), Some(true));
+        assert_eq!(list[0]["n_ctx"].as_u64(), Some(4096));
+        assert_eq!(list[0]["n_ctx_processed"].as_u64(), Some(1024));
+        assert_eq!(list[0]["n_cache_tokens"].as_u64(), Some(512));
+        assert_eq!(list[0]["n_evaluated_tokens"].as_u64(), Some(33));
+        assert_eq!(list[1]["id"].as_u64(), Some(1));
+        assert_eq!(list[1]["is_processing"].as_bool(), Some(false));
+    }
 }
