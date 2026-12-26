@@ -1,6 +1,7 @@
 //! The root component. Shell follows the Basalt Studio reference design
 //! (github.com/ProteusFR/Basalt-Studio, itself adapted from Strata): a
-//! full-height left sidebar (brand, Chats list + new-chat icon, engine card
+//! full-width top bar (sidebar toggle left, chat search right) over a
+//! full-height left sidebar (Chats list + new-chat icon, engine card
 //! and page navigation) next to a main column with a 64px header (page title,
 //! model picker, status pill) over the page content. Pages: Chat (with the
 //! artifact preview pane on the right), Models (library), Monitor, Settings.
@@ -2909,11 +2910,22 @@ impl Component for Root {
             .unwrap_or_else(|| "RustingStrata".into());
         let root = View::from(
             Grid::new()
-                .columns([GridLength::Pixel(sidebar_w), GridLength::Star(1.0)])
+                .rows([GridLength::Auto, GridLength::Star(1.0)])
                 .background(theme::BG)
                 .children((
-                    cell(self.sidebar(context), 0),
-                    cell(self.main_column(context), 1),
+                    cell_at(self.top_bar(context), 0, 0),
+                    cell_at(
+                        View::from(
+                            Grid::new()
+                                .columns([GridLength::Pixel(sidebar_w), GridLength::Star(1.0)])
+                                .children((
+                                    cell(self.sidebar(context), 0),
+                                    cell(self.main_column(context), 1),
+                                )),
+                        ),
+                        1,
+                        0,
+                    ),
                 )),
         )
         .content_dialog(self.dialog_view(context));
@@ -2930,7 +2942,31 @@ impl Component for Root {
             }
         }
         context.window_visuals(visuals);
-        context.window_frame(title, root)
+        // Issue #105: build the window frame manually instead of via
+        // context.window_frame() so the WinUI 3 TitleBar carries the app
+        // icon (IconSource) alongside the title text. window_frame only
+        // sets .title(); the TitleBar extends into the OS title bar area
+        // (SetExtendsContentIntoTitleBar) but renders no icon unless
+        // IconSource is explicitly set — AppWindow.SetIcon (applied from
+        // visuals.icon) only affects taskbar/Alt+Tab, not the title bar.
+        context.window_title(title.clone());
+        let mut title_bar = TitleBar::new().title(title.clone());
+        if let Ok(exe) = std::env::current_exe() {
+            let icon_path = exe.with_file_name("icon.ico");
+            if icon_path.is_file() {
+                if let Ok(icon) = Icon::image_file(&icon_path) {
+                    title_bar = title_bar.icon(icon);
+                }
+            }
+        }
+        View::from(
+            Grid::new()
+                .rows([GridLength::Auto, GridLength::Star(1.0)])
+                .children((
+                    View::from(title_bar),
+                    View::from(Border::new().grid_row(1).content(root)),
+                )),
+        )
     }
 }
 
@@ -3673,69 +3709,69 @@ impl Root {
         )
     }
 
+    // ----- top bar (issue #105) -----
+
+    /// Full-width top row above the sidebar/main-column split. Issue #105 /
+    /// epic #103: the in-client brand row (strata logo + "RustingStrata"
+    /// text) is removed — app identity lives in the OS title bar via
+    /// window_frame title + visuals.icon (icon.ico next to the exe). The
+    /// sidebar hide/show toggle is the sole icon on the left; the chat
+    /// search toggle is on the right. Back/forward icons are deferred
+    /// pending user clarification (navigation history vs page switching).
+    /// Explicit automation_name (issue #90 pattern): icon-only content
+    /// propagates no UIA name, and the actions must stay UIA reachable.
+    fn top_bar(&self, context: &mut ViewContext<Self>) -> View {
+        let rail = !self.sidebar_open;
+        let pane_button = View::from(
+            Button::new()
+                .content(View::from(
+                    SymbolIcon::new()
+                        .symbol(if rail { Symbol::OpenPane } else { Symbol::ClosePane })
+                        .vertical_alignment(VerticalAlignment::Center),
+                ))
+                .padding(Thickness::uniform(0.0))
+                .width(theme::H_CONTROL)
+                .height(theme::H_CONTROL)
+                .resource_overrides(theme::icon_resources())
+                .automation_name("Toggle sidebar")
+                .on_click(context.message(Msg::ToggleSidebar)),
+        );
+        let search_button = View::from(
+            Button::new()
+                .content(View::from(
+                    SymbolIcon::new()
+                        .symbol(if self.search_open { Symbol::Cancel } else { Symbol::Find })
+                        .vertical_alignment(VerticalAlignment::Center),
+                ))
+                .padding(Thickness::uniform(0.0))
+                .width(theme::H_CONTROL)
+                .height(theme::H_CONTROL)
+                .resource_overrides(theme::icon_resources())
+                .automation_name("Search chats")
+                .on_click(context.message(Msg::ToggleChatSearch)),
+        );
+        View::from(
+            Border::new()
+                .background(theme::SURFACE)
+                .border_brush(theme::LINE)
+                .border_thickness(Thickness::new(0.0, 0.0, 0.0, theme::HAIRLINE))
+                .height(theme::SP_64)
+                .padding(Thickness::new(theme::SP_20, 0.0, theme::SP_20, 0.0))
+                .content(View::from(
+                    Grid::new()
+                        .columns([GridLength::Star(1.0), GridLength::Auto])
+                        .children((
+                            cell(hrow(0.0, vec![pane_button]), 0),
+                            cell(search_button, 1),
+                        )),
+                )),
+        )
+    }
+
     // ----- sidebar -----
 
     fn sidebar(&self, context: &mut ViewContext<Self>) -> View {
         let rail = !self.sidebar_open;
-        let pane_icon = View::from(
-            SymbolIcon::new()
-                .symbol(if rail { Symbol::OpenPane } else { Symbol::ClosePane })
-                .vertical_alignment(VerticalAlignment::Center),
-        );
-        let pane_button = theme::icon_button(pane_icon, context.message(Msg::ToggleSidebar));
-
-        let brand = if rail {
-            pane_button
-        } else {
-            let logo = std::env::current_exe()
-                .ok()
-                .map(|e| e.with_file_name("icon-32.png"))
-                .filter(|p| p.is_file())
-                .and_then(|p| Image::new().source_file(p).ok())
-                .map(|img| View::from(img.width(28.0).height(28.0)))
-                .unwrap_or_else(|| {
-                    // Issue #76: brand-mark fallback renders from Segoe Fluent
-                    // Icons (FontIcon default font family = SymbolThemeFontFamily
-                    // on Win11). U+E734 FavoriteStar (filled star) replaces the
-                    // former text diamond "◆" U+25C6 @ 18px BOLD.
-                    View::from(
-                        FontIcon::new()
-                            .glyph("\u{E734}")
-                            .font_size(theme::ICON_NAV)
-                            .foreground(theme::ACCENT)
-                            .vertical_alignment(VerticalAlignment::Center),
-                    )
-                });
-            View::from(
-                Grid::new()
-                    .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
-                    .children((
-                        cell(logo, 0),
-                        cell(
-                            View::from(
-                                TextBlock::new()
-                                    .text("RustingStrata")
-                                    .font_family(theme::FONT_UI)
-                                    .font_size(theme::FS_BODY)
-                                    .foreground(theme::INK)
-                                    .font_weight(FontWeight::SEMI_BOLD)
-                                    .vertical_alignment(VerticalAlignment::Center)
-                                    .margin(Thickness::new(theme::SP_12, 0.0, 0.0, 0.0)),
-                            ),
-                            1,
-                        ),
-                        cell(pane_button, 2),
-                    )),
-            )
-        };
-        let brand_row = View::from(
-            Border::new()
-                .height(theme::SP_64)
-                .padding(Thickness::new(if rail { 0.0 } else { theme::SP_20 }, 0.0, theme::SP_12, 0.0))
-                .border_brush(theme::LINE)
-                .border_thickness(Thickness::new(0.0, 0.0, 0.0, theme::HAIRLINE))
-                .content(brand),
-        );
 
         // Scrollable middle: Chats header row + Chats list. Issue #104: the
         // emerald "+ New chat" button is replaced by a + icon action on the
@@ -3771,41 +3807,16 @@ impl Root {
                     .children((cell(new_chat_button, 0),))
                     .horizontal_alignment(HorizontalAlignment::Center),
             ));
-            items.push(View::from(
-                Grid::new()
-                    .children((cell(
-                        theme::icon_button(
-                            View::from(
-                                SymbolIcon::new()
-                                    .symbol(Symbol::Find)
-                                    .vertical_alignment(VerticalAlignment::Center),
-                            ),
-                            context.message(Msg::ToggleChatSearch),
-                        ),
-                        0,
-                    ),))
-                    .horizontal_alignment(HorizontalAlignment::Center),
-            ));
         } else {
             // Chats header row: + new-chat icon (issue #104) at the LEFT of
-            // the "Chats" label, so sibling issue #105 can move the search
-            // icon to the top row without touching the + action; then the
-            // group label and the search toggle.
-            let search_button = theme::icon_button(
-                View::from(
-                    SymbolIcon::new()
-                        .symbol(if self.search_open { Symbol::Cancel } else { Symbol::Find })
-                        .vertical_alignment(VerticalAlignment::Center),
-                ),
-                context.message(Msg::ToggleChatSearch),
-            );
+            // the "Chats" label. Issue #105 moved the search toggle to the
+            // full-width top bar, so this row is now just + and the label.
             items.push(View::from(
                 Grid::new()
-                    .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
+                    .columns([GridLength::Auto, GridLength::Star(1.0)])
                     .children((
                         cell(new_chat_button, 0),
                         cell(theme::group_label("Chats"), 1),
-                        cell(search_button, 2),
                     )),
             ));
             if self.search_open {
@@ -3881,11 +3892,10 @@ impl Root {
                 .border_thickness(Thickness::new(0.0, 0.0, theme::HAIRLINE, 0.0))
                 .content(View::from(
                     Grid::new()
-                        .rows([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
+                        .rows([GridLength::Star(1.0), GridLength::Auto])
                         .children((
-                            cell_at(brand_row, 0, 0),
-                            cell_at(scroll, 1, 0),
-                            cell_at(foot_panel, 2, 0),
+                            cell_at(scroll, 0, 0),
+                            cell_at(foot_panel, 1, 0),
                         )),
                 )),
         )
