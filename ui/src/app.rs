@@ -9,6 +9,8 @@
 //! thread per generation); the UI thread only applies events.
 
 use std::cell::RefCell;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -889,6 +891,17 @@ fn copy_text_for(m: &UiMessage) -> &str {
     &m.content
 }
 
+/// Issue #94: CREATE_NO_WINDOW — spawn the browser-fallback `cmd /c start`
+/// child without allocating a console window. A console-subsystem child
+/// spawned from this GUI-subsystem app would otherwise get a new console,
+/// which Windows 11 delegates to the default terminal app (a visible Windows
+/// Terminal window pops on every fallback invocation). The flag suppresses
+/// the console allocation entirely. Safe because the child detaches
+/// immediately (`start` shell-executes the file, then cmd exits) and never
+/// reads console input; stdio stays inherited exactly as before.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// Issue #62: shared "open in browser" helper for the preview pane
 /// toolbar's globe ([`Msg::OpenInBrowser`]), the artifact card's Open
 /// action ([`Msg::OpenArtifactInBrowser`]) and the preview pane's
@@ -900,16 +913,21 @@ fn copy_text_for(m: &UiMessage) -> &str {
 /// previous artifact's still-open file. Re-opening identical content reuses
 /// the same file — the bytes would be identical anyway (documented
 /// decision).
+///
+/// Issue #94: on Windows the spawn carries CREATE_NO_WINDOW (const above)
+/// so the fallback never pops a console/terminal window.
 fn open_html_in_browser(html: &str) -> Result<(), String> {
     let path = preview_temp_path(html);
     std::fs::write(&path, html).map_err(|e| format!("writing preview: {e}"))?;
-    std::process::Command::new("cmd")
-        .arg("/c")
-        .arg("start")
-        .arg("")
-        .arg(&path)
-        .spawn()
-        .map_err(|e| format!("opening browser: {e}"))?;
+    let mut cmd = std::process::Command::new("cmd");
+    cmd.arg("/c").arg("start").arg("").arg(&path);
+    // Issue #94: no visible console/terminal window for the detaching child
+    // (empirically verified with an EnumWindows A/B: without the flag every
+    // spawn pops a Windows Terminal window, with it none do, and the file
+    // still opens in the default browser).
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.spawn().map_err(|e| format!("opening browser: {e}"))?;
     Ok(())
 }
 
@@ -6150,6 +6168,24 @@ mod tests {
         assert_eq!(fnv1a64(b""), 0xcbf29ce484222325);
         assert_eq!(fnv1a64(b"a"), 0xaf63dc4c8601ec8c);
         assert_eq!(fnv1a64(b"foobar"), 0x85944171f73967e8);
+    }
+
+    /// Issue #94: the browser fallback spawns `cmd /c start` with
+    /// CREATE_NO_WINDOW on Windows so no console/terminal window pops; the
+    /// flag must not break the spawn itself. Pins the constant and proves a
+    /// console-subsystem child still spawns and exits 0 with the flag under
+    /// the fallback's inherited stdio. Window suppression itself is verified
+    /// empirically (EnumWindows A/B, see the issue #94 dev notes) — a unit
+    /// test cannot observe top-level windows from a console parent.
+    #[cfg(windows)]
+    #[test]
+    fn create_no_window_fallback_child_still_spawns() {
+        assert_eq!(CREATE_NO_WINDOW, 0x0800_0000);
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/c", "exit", "0"]);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let status = cmd.status().expect("spawn cmd with CREATE_NO_WINDOW");
+        assert!(status.success());
     }
 
     #[test]
