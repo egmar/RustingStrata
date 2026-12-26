@@ -4402,7 +4402,7 @@ impl Root {
                         .font_size(14.0)
                         .foreground(theme::INK_MUTED)
                         .horizontal_alignment(HorizontalAlignment::Center)
-                        .margin(Thickness::uniform(40.0)),
+                        .margin(Thickness::uniform(theme::SP_40)),
                 )]
             } else {
                 Vec::new()
@@ -4419,7 +4419,7 @@ impl Root {
         } else {
             theme::primary_button(
                 hrow(
-                    8.0,
+                    theme::SP_8,
                     vec![
                         View::from(
                             FontIcon::new()
@@ -4491,7 +4491,7 @@ impl Root {
                         .element_ref(&self.composer_focus)
                         .background(Color::transparent())
                         .border_thickness(Thickness::uniform(0.0))
-                        .padding(Thickness::new(8.0, 6.0, 8.0, 6.0))
+                        .padding(Thickness::new(theme::SP_8, theme::SP_4, theme::SP_8, theme::SP_4))
                         .on_text_changed(
                             context.callback(|s: Rc<str>| Msg::Composer(s.to_string())),
                         ),
@@ -4501,11 +4501,14 @@ impl Root {
             Border::new()
                 .background(theme::SURFACE)
                 .border_brush(theme::LINE)
-                .border_thickness(Thickness::uniform(1.5))
+                .border_thickness(Thickness::uniform(theme::HAIRLINE))
                 .corner_radius(CornerRadius::uniform(theme::R_CONTAINER))
-                .padding(Thickness::uniform(10.0))
-                .margin(Thickness::new(24.0, 0.0, 24.0, 20.0))
-                .content(vstack(8.0, vec![composer_input, composer_bar])),
+                // Issue #72: 10->SP_12 (stock WinUI ~12px control padding);
+                // with the TextBox vertical padding 6->SP_4 above, the combined
+                // vertical inset stays 16px so the text does not move.
+                .padding(Thickness::uniform(theme::SP_12))
+                .margin(Thickness::new(theme::SP_24, 0.0, theme::SP_24, theme::SP_20))
+                .content(vstack(theme::SP_8, vec![composer_input, composer_bar])),
         );
 
         View::from(
@@ -4533,8 +4536,8 @@ impl Root {
                                 .element_ref(self.transcript_scroll.element_ref())
                                 .content(
                                     Border::new()
-                                        .padding(Thickness::new(24.0, 24.0, 24.0, 12.0))
-                                        .content(vstack(16.0, transcript)),
+                                        .padding(Thickness::new(theme::SP_24, theme::SP_24, theme::SP_24, theme::SP_12))
+                                        .content(vstack(theme::SP_16, transcript)),
                                 ),
                         ),
                         0,
@@ -4550,8 +4553,11 @@ impl Root {
             let bubble = View::from(
                 Border::new()
                     .background(theme::ACCENT)
-                    .corner_radius(CornerRadius::new(20.0, 20.0, 6.0, 20.0))
-                    .padding(Thickness::new(16.0, 12.0, 16.0, 12.0))
+                    // Issue #72 / epic O3: asymmetric tail kept on the token
+                    // scale - R_CONTAINER body, R_SMALL tail (bottom-right for
+                    // the right-aligned user bubble).
+                    .corner_radius(CornerRadius::new(theme::R_CONTAINER, theme::R_CONTAINER, theme::R_SMALL, theme::R_CONTAINER))
+                    .padding(Thickness::new(theme::SP_16, theme::SP_12, theme::SP_16, theme::SP_12))
                     .max_width(720.0)
                     .content(View::from(
                         TextBlock::new()
@@ -4615,7 +4621,7 @@ impl Root {
                             .text_wrapping(TextWrapping::Wrap)
                             .is_text_selection_enabled(!has_link)
                             // One nesting level: indent under the parent item.
-                            .margin(Thickness::new(24.0, 0.0, 0.0, 0.0)),
+                            .margin(Thickness::new(theme::SP_24, 0.0, 0.0, 0.0)),
                     )
                 }
                 Block::Quote(t) => {
@@ -4626,9 +4632,9 @@ impl Root {
                             // has no color lever, so the quoted text is muted
                             // with opacity instead of a foreground brush.
                             .border_brush(theme::ACCENT)
-                            .border_thickness(Thickness::new(3.0, 0.0, 0.0, 0.0))
-                            .padding(Thickness::new(10.0, 2.0, 8.0, 2.0))
-                            .margin(Thickness::new(0.0, 4.0, 0.0, 4.0))
+                            .border_thickness(Thickness::new(theme::SP_4, 0.0, 0.0, 0.0))
+                            .padding(Thickness::new(theme::SP_8, theme::R_SMALL, theme::SP_8, theme::R_SMALL))
+                            .margin(Thickness::new(0.0, theme::SP_4, 0.0, theme::SP_4))
                             .content(View::from(
                                 RichTextBlock::new()
                                     .paragraphs(rich)
@@ -4667,8 +4673,14 @@ impl Root {
                         View::from(
                             Border::new()
                                 .background(theme::ACCENT_TINT)
-                                .corner_radius(CornerRadius::uniform(6.0))
-                                .padding(Thickness::new(8.0, 3.0, 8.0, 3.0))
+                                // Issue #72 / epic O4: lang badge keeps the pill
+                                // shape via r_pill(height) (the #71 status_pill
+                                // pattern); SP_20 matches its natural height and
+                                // R_SMALL vertical padding keeps the 11px label
+                                // unclipped inside the fixed height.
+                                .corner_radius(CornerRadius::uniform(theme::r_pill(theme::SP_20)))
+                                .height(theme::SP_20)
+                                .padding(Thickness::new(theme::SP_8, theme::R_SMALL, theme::SP_8, theme::R_SMALL))
                                 .vertical_alignment(VerticalAlignment::Center)
                                 .content(theme::text(
                                     c.badge_label(),
@@ -4687,15 +4699,15 @@ impl Root {
                         Border::new()
                             .background(Color::rgb(0x0a, 0x0c, 0x0e))
                             .corner_radius(CornerRadius::uniform(theme::R_CONTAINER))
-                            .margin(Thickness::new(0.0, 4.0, 0.0, 4.0))
+                            .margin(Thickness::new(0.0, theme::SP_4, 0.0, theme::SP_4))
                             .content(vstack(
                                 0.0,
                                 vec![
                                     View::from(
                                         Border::new()
                                             .border_brush(theme::LINE)
-                                            .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
-                                            .padding(Thickness::new(12.0, 6.0, 12.0, 6.0))
+                                            .border_thickness(Thickness::new(0.0, 0.0, 0.0, theme::HAIRLINE))
+                                            .padding(Thickness::new(theme::SP_12, theme::SP_4, theme::SP_12, theme::SP_4))
                                             .content(View::from(
                                                 Grid::new()
                                                     .columns([
@@ -4703,7 +4715,7 @@ impl Root {
                                                         GridLength::Star(1.0),
                                                         GridLength::Auto,
                                                     ])
-                                                    .column_spacing(10.0)
+                                                    .column_spacing(theme::SP_12)
                                                     .children((
                                                         cell(badge, 0),
                                                         cell(
@@ -4716,7 +4728,7 @@ impl Root {
                                     ),
                                     View::from(
                                         Border::new()
-                                            .padding(Thickness::new(12.0, 8.0, 12.0, 12.0))
+                                            .padding(Thickness::new(theme::SP_12, theme::SP_8, theme::SP_12, theme::SP_12))
                                             .content(View::from(
                                                 TextBlock::new()
                                                     .text(c.code)
@@ -4766,10 +4778,10 @@ impl Root {
                         Border::new()
                             .background(theme::SURFACE_2)
                             .border_brush(theme::LINE)
-                            .border_thickness(Thickness::uniform(1.0))
+                            .border_thickness(Thickness::uniform(theme::HAIRLINE))
                             .corner_radius(CornerRadius::uniform(theme::R_CONTAINER))
-                            .padding(Thickness::new(10.0, 8.0, 10.0, 8.0))
-                            .margin(Thickness::new(0.0, 4.0, 0.0, 4.0))
+                            .padding(Thickness::new(theme::SP_8, theme::SP_8, theme::SP_8, theme::SP_8))
+                            .margin(Thickness::new(0.0, theme::SP_4, 0.0, theme::SP_4))
                             .content(vstack(2.0, rows)),
                     )
                 }
@@ -4787,11 +4799,14 @@ impl Root {
             Border::new()
                 .background(theme::SURFACE)
                 .border_brush(border)
-                .border_thickness(Thickness::uniform(1.0))
-                .corner_radius(CornerRadius::new(20.0, 20.0, 20.0, 6.0))
-                .padding(Thickness::new(16.0, 12.0, 16.0, 12.0))
+                .border_thickness(Thickness::uniform(theme::HAIRLINE))
+                // Issue #72 / epic O3: asymmetric tail kept on the token
+                // scale - R_CONTAINER body, R_SMALL tail (bottom-left for the
+                // left-aligned assistant bubble).
+                .corner_radius(CornerRadius::new(theme::R_CONTAINER, theme::R_CONTAINER, theme::R_CONTAINER, theme::R_SMALL))
+                .padding(Thickness::new(theme::SP_16, theme::SP_12, theme::SP_16, theme::SP_12))
                 .max_width(720.0)
-                .content(vstack(6.0, blocks)),
+                .content(vstack(theme::SP_8, blocks)),
         );
         // Issue #60/#61: footer under the reply bubble — the live
         // elapsed/tok-s indicator while this message streams, the
@@ -4806,7 +4821,7 @@ impl Root {
                     .text(text)
                     .font_size(11.5)
                     .foreground(theme::INK_MUTED)
-                    .margin(Thickness::new(6.0, 3.0, 0.0, 0.0)),
+                    .margin(Thickness::new(theme::SP_8, theme::SP_4, 0.0, 0.0)),
             )
         };
         match reply_footer(streaming, m.status, m.caption.is_some()) {
@@ -4831,10 +4846,10 @@ impl Root {
                 }
                 column.push(View::from(
                     StackPanel::new()
-                        .spacing(8.0)
+                        .spacing(theme::SP_8)
                         .orientation(Orientation::Horizontal)
                         .children(row)
-                        .margin(Thickness::new(6.0, 3.0, 0.0, 0.0)),
+                        .margin(Thickness::new(theme::SP_8, theme::SP_4, 0.0, 0.0)),
                 ));
             }
             ReplyFooter::Caption => {
@@ -4987,8 +5002,10 @@ impl Root {
         let badge = View::from(
             Border::new()
                 .background(theme::ACCENT_TINT)
-                .corner_radius(CornerRadius::uniform(6.0))
-                .padding(Thickness::new(8.0, 3.0, 8.0, 3.0))
+                // Issue #72 / epic O4: pill via r_pill(height), #71 pattern.
+                .corner_radius(CornerRadius::uniform(theme::r_pill(theme::SP_20)))
+                .height(theme::SP_20)
+                .padding(Thickness::new(theme::SP_8, theme::R_SMALL, theme::SP_8, theme::R_SMALL))
                 .vertical_alignment(VerticalAlignment::Center)
                 .content(theme::text(
                     artifact.lang.to_uppercase(),
@@ -5024,7 +5041,7 @@ impl Root {
                 let code = code.clone();
                 theme::secondary_button(
                     hrow(
-                        6.0,
+                        theme::SP_8,
                         vec![
                             View::from(
                                 FontIcon::new()
@@ -5039,16 +5056,16 @@ impl Root {
                     context.callback(move |()| Msg::OpenArtifactInBrowser(code.clone())),
                 )
             };
-            hrow(8.0, vec![copy, preview, open])
+            hrow(theme::SP_8, vec![copy, preview, open])
         } else {
             copy
         };
         View::from(
             Border::new()
                 .background(theme::SURFACE_2)
-                .corner_radius(CornerRadius::uniform(12.0))
-                .padding(Thickness::new(12.0, 8.0, 12.0, 8.0))
-                .margin(Thickness::new(0.0, 6.0, 0.0, 0.0))
+                .corner_radius(CornerRadius::uniform(theme::R_CONTAINER))
+                .padding(Thickness::new(theme::SP_12, theme::SP_8, theme::SP_12, theme::SP_8))
+                .margin(Thickness::new(0.0, theme::SP_4, 0.0, 0.0))
                 .content(View::from(
                     Grid::new()
                         .columns([
@@ -5057,7 +5074,7 @@ impl Root {
                             GridLength::Auto,
                             GridLength::Auto,
                         ])
-                        .column_spacing(10.0)
+                        .column_spacing(theme::SP_12)
                         .children((
                             cell(badge, 0),
                             cell(
