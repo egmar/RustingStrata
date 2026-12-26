@@ -1396,7 +1396,8 @@ fn prompt_progress_card(read: u64, total: u64) -> (String, String) {
 /// vram / experts / drafts cards also require both array elements — a short
 /// or empty array omits the card (the direct index used to panic). The fourth
 /// tuple field tags the cards that carry a history sparkline (issue #17: VRAM
-/// used, CPU %, RSS, live prefill tok/s). Pure, unit-tested.
+/// used, CPU %, RSS, live prefill tok/s; issue #92 adds live decode tok/s).
+/// Pure, unit-tested.
 fn metric_cards(stats: &serde_json::Value) -> Vec<(String, String, String, Option<Metric>)> {
     let mut metrics: Vec<(String, String, String, Option<Metric>)> = Vec::new();
     if let Some(vram) = stats["vram"].as_array() {
@@ -1457,6 +1458,20 @@ fn metric_cards(stats: &serde_json::Value) -> Vec<(String, String, String, Optio
             format!("{rate:.0} tok/s"),
             "current generation".into(),
             Some(Metric::PrefillTokS),
+        ));
+    }
+    // Issue #92: the live decode rate, next to the live prefill rate. The
+    // engine always serializes live_decode_tok_s (#20: 0.0 while idle), so
+    // the card renders whenever the payload carries the field — idle reads
+    // "0 tok/s", the same idle rendering as the prefill card; a payload
+    // without the field (an older engine) omits the card like any other
+    // absent optional.
+    if let Some(rate) = stats["live_decode_tok_s"].as_f64() {
+        metrics.push((
+            "Live decode".into(),
+            format!("{rate:.0} tok/s"),
+            "current generation".into(),
+            Some(Metric::DecodeTokS),
         ));
     }
     // Issue #12: prompt progress (read / total tokens) while a
@@ -5945,7 +5960,8 @@ impl Root {
         }
 
         // Issue #17: the fourth tuple field tags the cards that carry a
-        // history sparkline (VRAM used, CPU %, RSS, live prefill tok/s).
+        // history sparkline (VRAM used, CPU %, RSS, live prefill tok/s;
+        // issue #92 adds live decode tok/s).
         // Issue #22: the assembly lives in metric_cards (extracted verbatim
         // from this spot for unit-testability; behavior unchanged).
         let mut metrics: Vec<(String, String, String, Option<Metric>)> =
@@ -8667,6 +8683,76 @@ mod tests {
         assert_eq!(mem.3, Some(Metric::Rss));
         let cpu = cards.iter().find(|c| c.0 == "CPU").expect("cpu_pct present");
         assert_eq!(cpu.1, "10%");
+    }
+
+    #[test]
+    fn metric_cards_show_the_live_decode_card_next_to_the_prefill_card() {
+        // Issue #92: a payload carrying live_decode_tok_s renders the Live
+        // decode card immediately after Live prefill, formatted like it
+        // ("{rate:.0} tok/s", "current generation") and tagged with the
+        // previously-unused Metric::DecodeTokS history slot (#17).
+        let mut stats = canned_stats();
+        stats["live_decode_tok_s"] = serde_json::json!(83.0);
+        let cards = metric_cards(&stats);
+        let labels: Vec<&str> = cards.iter().map(|c| c.0.as_str()).collect();
+        let i = labels
+            .iter()
+            .position(|l| *l == "Live decode")
+            .expect("decode field shows the card");
+        assert_eq!(labels[i - 1], "Live prefill");
+        assert_eq!(cards[i].1, "83 tok/s");
+        assert_eq!(cards[i].2, "current generation");
+        assert_eq!(cards[i].3, Some(Metric::DecodeTokS));
+    }
+
+    #[test]
+    fn metric_cards_render_the_live_decode_card_at_zero_while_idle() {
+        // Issue #92/#20: the engine always serializes live_decode_tok_s,
+        // 0.0 while not generating — the card stays present and reads
+        // "0 tok/s", the same idle rendering as the Live prefill card. A
+        // fractional live rate rounds like the prefill card's formatting.
+        let mut stats = canned_stats();
+        stats["live_decode_tok_s"] = serde_json::json!(0.0);
+        let cards = metric_cards(&stats);
+        let decode = cards
+            .iter()
+            .find(|c| c.0 == "Live decode")
+            .expect("idle payload still carries the field");
+        assert_eq!(decode.1, "0 tok/s");
+        assert_eq!(decode.3, Some(Metric::DecodeTokS));
+        stats["live_decode_tok_s"] = serde_json::json!(12.6);
+        let cards = metric_cards(&stats);
+        let decode = cards
+            .iter()
+            .find(|c| c.0 == "Live decode")
+            .expect("live rate shows the card");
+        assert_eq!(decode.1, "13 tok/s");
+    }
+
+    #[test]
+    fn metric_cards_omit_the_live_decode_card_when_the_field_is_absent() {
+        // Issue #92: missing-field tolerance per the #91 conventions — a
+        // payload without live_decode_tok_s (older engine, partial mock)
+        // drops only the Live decode card; null behaves identically, and
+        // the other cards are unaffected.
+        for stats in [
+            canned_stats(),
+            serde_json::json!({ "live_decode_tok_s": null, "live_prefill_tok_s": 600.0 }),
+        ] {
+            let cards = metric_cards(&stats);
+            assert!(
+                cards.iter().all(|c| c.0 != "Live decode"),
+                "stats={stats}"
+            );
+        }
+        // A payload carrying the field alongside nothing else still renders it.
+        let cards = metric_cards(&serde_json::json!({ "live_decode_tok_s": 5.0 }));
+        let decode = cards
+            .iter()
+            .find(|c| c.0 == "Live decode")
+            .expect("field present renders the card");
+        assert_eq!(decode.1, "5 tok/s");
+        assert_eq!(decode.3, Some(Metric::DecodeTokS));
     }
 
     #[test]

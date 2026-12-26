@@ -57,11 +57,9 @@ pub enum Metric {
     Rss,
     /// Live prefill rate (tok/s).
     PrefillTokS,
-    /// Live decode rate (tok/s). Designed for the engine child "live decode
-    /// tok/s": the field is read when present, so the series fills in by
-    /// itself once the engine starts reporting it. No gauge card renders it
-    /// yet, so only the unit tests construct this variant today.
-    #[allow(dead_code)]
+    /// Live decode rate (tok/s). The engine's `live_decode_tok_s` field
+    /// (#20) feeds it via [`Sample::from_stats`]; the Monitor's Live decode
+    /// gauge card (#92) renders the value and this series' sparkline.
     DecodeTokS,
 }
 
@@ -78,7 +76,8 @@ pub struct Sample {
     pub rss_bytes: Option<u64>,
     /// Live prefill rate, tok/s.
     pub prefill_tok_s: Option<f64>,
-    /// Live decode rate, tok/s; None until the engine reports it (issue #17).
+    /// Live decode rate, tok/s; None when the payload carries no
+    /// `live_decode_tok_s` (issues #17/#92).
     pub decode_tok_s: Option<f64>,
 }
 
@@ -321,7 +320,7 @@ mod tests {
         assert_eq!(s.cpu_pct, Some(42.5));
         assert_eq!(s.rss_bytes, Some(1_500_000_000));
         assert_eq!(s.prefill_tok_s, Some(600.0));
-        assert_eq!(s.decode_tok_s, None); // engine child not landed yet
+        assert_eq!(s.decode_tok_s, None); // this payload carries no live_decode_tok_s
     }
 
     #[test]
@@ -345,6 +344,30 @@ mod tests {
         let mut h = History::new(10);
         h.push(s, "m");
         assert_eq!(h.series(Metric::DecodeTokS), vec![83.5]);
+    }
+
+    #[test]
+    fn decode_series_populates_from_poll_samples_and_resets_on_model_change() {
+        // Issue #92: the Live decode card's sparkline draws this series —
+        // samples carrying live_decode_tok_s fill it in arrival order,
+        // samples without the field are skipped, and a model change clears
+        // it (#17 semantics, shared by every metric).
+        let mut h = History::new(10);
+        h.push(
+            Sample::from_stats(&serde_json::json!({ "live_decode_tok_s": 80.0 }), 1),
+            "a",
+        );
+        h.push(Sample::from_stats(&serde_json::json!({}), 2), "a"); // no field: skipped
+        h.push(
+            Sample::from_stats(&serde_json::json!({ "live_decode_tok_s": 83.5 }), 3),
+            "a",
+        );
+        assert_eq!(h.series(Metric::DecodeTokS), vec![80.0, 83.5]);
+        assert!(h.push(
+            Sample::from_stats(&serde_json::json!({ "live_decode_tok_s": 90.0 }), 4),
+            "b"
+        ));
+        assert_eq!(h.series(Metric::DecodeTokS), vec![90.0]);
     }
 
     #[test]
