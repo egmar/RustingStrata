@@ -1397,6 +1397,10 @@ fn prompt_progress_card(read: u64, total: u64) -> (String, String) {
 /// or empty array omits the card (the direct index used to panic). The fourth
 /// tuple field tags the cards that carry a history sparkline (issue #17: VRAM
 /// used, CPU %, RSS, live prefill tok/s; issue #92 adds live decode tok/s).
+/// Issue #93 adds the GPU utilization card after CPU (no sparkline: the issue
+/// asks for none and history.rs has no Metric slot for GPU util). Per the
+/// orchestrator/user ruling on the null-rendering ambiguity, a present-but-null
+/// gpu_util_pct renders the card with the em dash; only a missing field omits it.
 /// Pure, unit-tested.
 fn metric_cards(stats: &serde_json::Value) -> Vec<(String, String, String, Option<Metric>)> {
     let mut metrics: Vec<(String, String, String, Option<Metric>)> = Vec::new();
@@ -1433,6 +1437,33 @@ fn metric_cards(stats: &serde_json::Value) -> Vec<(String, String, String, Optio
                 Some(Metric::Cpu),
             ));
         }
+    }
+    // Issue #93: GPU utilization, next to the CPU card — both are hardware
+    // utilization readings. The engine samples gpu_util_pct on the vram
+    // cadence (after load and after each request, never mid-generation), so
+    // the subtitle states the cadence: a value read mid-generation is the
+    // previous cadence sample, not a live reading. Per the orchestrator/user
+    // ruling on the null-rendering ambiguity (issue #93): the engine always
+    // serializes the field (#21 contract) — null when unmeasured (CPU
+    // backend, Slot runner, non-Windows, no model), a number when measured.
+    // Null is a first-class contract state distinct from missing: a
+    // present-but-null field renders the card with the em dash (the
+    // value-level dash convention of gi()/format_mean_ms()), keeping the
+    // card stable across model load/unload and self-explanatory on CPU-only
+    // machines; only a field entirely MISSING from the payload (older
+    // engine, #91 missing-field convention) omits the card. No history tag:
+    // the issue asks for no sparkline and history.rs has no Metric slot for
+    // GPU util.
+    if let Some(field) = stats.get("gpu_util_pct") {
+        let value = field
+            .as_f64()
+            .map_or_else(|| "—".to_string(), |util| format!("{util:.0}%"));
+        metrics.push((
+            "GPU".into(),
+            value,
+            "sampled after each request".into(),
+            None,
+        ));
     }
     metrics.push((
         "Context".into(),
@@ -8753,6 +8784,111 @@ mod tests {
             .expect("field present renders the card");
         assert_eq!(decode.1, "5 tok/s");
         assert_eq!(decode.3, Some(Metric::DecodeTokS));
+    }
+
+    #[test]
+    fn metric_cards_show_the_gpu_util_card_next_to_the_cpu_card() {
+        // Issue #93: a payload carrying a numeric gpu_util_pct renders the
+        // GPU card immediately after CPU (both are hardware utilization
+        // readings), formatted like the CPU card ("{util:.0}%") with the
+        // sampling cadence in the subtitle and no history tag (no sparkline).
+        let mut stats = canned_stats();
+        stats["gpu_util_pct"] = serde_json::json!(87.5);
+        let cards = metric_cards(&stats);
+        let labels: Vec<&str> = cards.iter().map(|c| c.0.as_str()).collect();
+        let i = labels
+            .iter()
+            .position(|l| *l == "GPU")
+            .expect("gpu_util_pct shows the card");
+        assert_eq!(labels[i - 1], "CPU");
+        assert_eq!(labels[i + 1], "Context");
+        assert_eq!(cards[i].1, "88%");
+        assert_eq!(cards[i].2, "sampled after each request");
+        assert_eq!(cards[i].3, None);
+    }
+
+    #[test]
+    fn metric_cards_render_the_gpu_util_dash_card_when_the_field_is_null() {
+        // Issue #93 (orchestrator/user ruling): gpu_util_pct is null when
+        // unmeasured (CPU backend, Slot runner, non-Windows, no model) — a
+        // first-class contract state distinct from missing. A present-but-null
+        // field renders the card with the em dash (the value-level dash
+        // convention of gi()/format_mean_ms()), keeping the card stable across
+        // model load/unload. Only a field entirely MISSING from the payload
+        // (#91 missing-field convention) omits the card.
+        // Null renders the dash card.
+        let cards = metric_cards(&serde_json::json!({
+            "gpu_util_pct": null,
+            "system": { "cpu_pct": 42.4 },
+        }));
+        let gpu = cards
+            .iter()
+            .find(|c| c.0 == "GPU")
+            .expect("null gpu_util_pct renders the dash card");
+        assert_eq!(gpu.1, "—");
+        assert_eq!(gpu.2, "sampled after each request");
+        assert_eq!(gpu.3, None);
+        // Missing field omits the card.
+        let cards = metric_cards(&canned_stats());
+        assert!(cards.iter().all(|c| c.0 != "GPU"), "missing field omits");
+        // A null gpu_util_pct in an otherwise full payload renders the dash
+        // card; every other card is unchanged.
+        let mut full = canned_stats();
+        full["gpu_util_pct"] = serde_json::json!(null);
+        let cards = metric_cards(&full);
+        let gpu = cards
+            .iter()
+            .find(|c| c.0 == "GPU")
+            .expect("null in full payload renders the dash card");
+        assert_eq!(gpu.1, "—");
+        assert!(cards.iter().any(|c| c.0 == "CPU"));
+        assert!(cards.iter().any(|c| c.0 == "VRAM"));
+    }
+
+    #[test]
+    fn metric_cards_format_the_gpu_util_card_like_the_cpu_card() {
+        // Issue #93: the GPU card rounds to an integer percent exactly
+        // like the CPU card ("{:.0}%"), so 87.5 reads "88%" and 0.4
+        // reads "0%". Rust's {:.0} rounds half-to-even (0.5→"0",
+        // 2.5→"2"), matching the CPU card's formatting.
+        for (input, expected) in [
+            (87.5f64, "88%"),
+            (0.4, "0%"),
+            (100.0, "100%"),
+            (42.0, "42%"),
+            (12.6, "13%"),
+        ] {
+            let cards = metric_cards(&serde_json::json!({ "gpu_util_pct": input }));
+            let gpu = cards
+                .iter()
+                .find(|c| c.0 == "GPU")
+                .expect("gpu_util_pct present renders the card");
+            assert_eq!(gpu.1, expected, "input={input}");
+            assert_eq!(gpu.2, "sampled after each request");
+            assert_eq!(gpu.3, None);
+        }
+    }
+
+    #[test]
+    fn metric_cards_tolerate_a_non_numeric_gpu_util_field() {
+        // Issue #93/#91: bounds-safe field access — a wrong-typed
+        // gpu_util_pct (string, array, bool) is present but unparseable,
+        // so it renders the dash like null (the gi() convention: any
+        // non-number value reads "—") instead of panicking. Only a
+        // missing field omits the card.
+        for stats in [
+            serde_json::json!({ "gpu_util_pct": "87.5" }),
+            serde_json::json!({ "gpu_util_pct": [87.5] }),
+            serde_json::json!({ "gpu_util_pct": true }),
+        ] {
+            let cards = metric_cards(&stats);
+            let gpu = cards
+                .iter()
+                .find(|c| c.0 == "GPU")
+                .unwrap_or_else(|| panic!("wrong-typed field renders dash card: stats={stats}"));
+            assert_eq!(gpu.1, "—", "stats={stats}");
+            assert_eq!(gpu.2, "sampled after each request");
+        }
     }
 
     #[test]
