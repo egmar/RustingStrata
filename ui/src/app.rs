@@ -1,7 +1,7 @@
 //! The root component. Shell follows the Basalt Studio reference design
 //! (github.com/ProteusFR/Basalt-Studio, itself adapted from Strata): a
-//! full-height left sidebar (brand, New chat, Chats list, engine card and
-//! page navigation) next to a main column with a 64px header (page title,
+//! full-height left sidebar (brand, Chats list + new-chat icon, engine card
+//! and page navigation) next to a main column with a 64px header (page title,
 //! model picker, status pill) over the page content. Pages: Chat (with the
 //! artifact preview pane on the right), Models (library), Monitor, Settings.
 //!
@@ -3737,46 +3737,40 @@ impl Root {
                 .content(brand),
         );
 
-        // Scrollable middle: New chat + Chats list.
+        // Scrollable middle: Chats header row + Chats list. Issue #104: the
+        // emerald "+ New chat" button is replaced by a + icon action on the
+        // Chats header row, reusing Msg::NewSession so the behavior is
+        // identical to the removed button. Placement: LEFT of the "Chats"
+        // label, so the action does not depend on the search icon staying on
+        // this row - sibling issue #105 moves the search icon to the top row
+        // and must not disturb the + icon. Explicit automation_name (issue
+        // #90 pattern): icon-only content propagates no UIA name, and the
+        // action must stay UIA/keyboard reachable. The collapsed rail keeps
+        // the same + icon button at the top of the scroll area, restyled
+        // from emerald primary to the standard icon button so no emerald
+        // remains anywhere in the sidebar.
         let mut items: Vec<View> = Vec::new();
-        let new_chat_content = if rail {
-            View::from(
-                SymbolIcon::new()
-                    .symbol(Symbol::Add)
-                    .vertical_alignment(VerticalAlignment::Center),
-            )
-        } else {
-            hrow(
-                theme::SP_8,
-                vec![
-                    View::from(
-                        SymbolIcon::new()
-                            .symbol(Symbol::Add)
-                            .vertical_alignment(VerticalAlignment::Center),
-                    ),
-                    theme::text("New chat", theme::FS_BODY, theme::ACCENT_INK, FontWeight::SEMI_BOLD),
-                ],
-            )
-        };
-        let new_chat = View::from(
+        let new_chat_button = View::from(
             Button::new()
-                .content(new_chat_content)
-                .height(theme::H_PROMINENT)
-                .padding(Thickness::new(theme::SP_20, 0.0, theme::SP_20, 0.0))
-                .resource_overrides(theme::primary_resources())
+                .content(View::from(
+                    SymbolIcon::new()
+                        .symbol(Symbol::Add)
+                        .vertical_alignment(VerticalAlignment::Center),
+                ))
+                .padding(Thickness::uniform(0.0))
+                .width(theme::H_CONTROL)
+                .height(theme::H_CONTROL)
+                .resource_overrides(theme::icon_resources())
+                .automation_name("New chat")
                 .on_click(context.message(Msg::NewSession)),
         );
-        items.push(if rail {
-            View::from(
-                Grid::new()
-                    .children((cell(new_chat, 0),))
-                    .horizontal_alignment(HorizontalAlignment::Center),
-            )
-        } else {
-            new_chat
-        });
 
         if rail {
+            items.push(View::from(
+                Grid::new()
+                    .children((cell(new_chat_button, 0),))
+                    .horizontal_alignment(HorizontalAlignment::Center),
+            ));
             items.push(View::from(
                 Grid::new()
                     .children((cell(
@@ -3793,7 +3787,10 @@ impl Root {
                     .horizontal_alignment(HorizontalAlignment::Center),
             ));
         } else {
-            // Chats group label + search toggle.
+            // Chats header row: + new-chat icon (issue #104) at the LEFT of
+            // the "Chats" label, so sibling issue #105 can move the search
+            // icon to the top row without touching the + action; then the
+            // group label and the search toggle.
             let search_button = theme::icon_button(
                 View::from(
                     SymbolIcon::new()
@@ -3804,10 +3801,11 @@ impl Root {
             );
             items.push(View::from(
                 Grid::new()
-                    .columns([GridLength::Star(1.0), GridLength::Auto])
+                    .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
                     .children((
-                        cell(theme::group_label("Chats"), 0),
-                        cell(search_button, 1),
+                        cell(new_chat_button, 0),
+                        cell(theme::group_label("Chats"), 1),
+                        cell(search_button, 2),
                     )),
             ));
             if self.search_open {
