@@ -6237,9 +6237,9 @@ impl Root {
                     .text(value.to_string())
                     .background(theme::SURFACE)
                     .border_brush(theme::LINE)
-                    .border_thickness(Thickness::uniform(1.5))
+                    .border_thickness(Thickness::uniform(theme::HAIRLINE))
                     .corner_radius(CornerRadius::uniform(theme::R_CONTROL))
-                    .padding(Thickness::new(14.0, 8.0, 14.0, 8.0))
+                    .padding(Thickness::new(theme::SP_12, theme::SP_8, theme::SP_12, theme::SP_8))
                     .on_text_changed(context.callback(move |t: Rc<str>| msg(t.to_string()))),
             )
         };
@@ -6255,7 +6255,7 @@ impl Root {
             };
         let field = |label: &str, control: View| -> View {
             vstack(
-                8.0,
+                theme::SP_8,
                 vec![
                     theme::text(label, 13.0, theme::INK_SOFT, FontWeight::MEDIUM),
                     control,
@@ -6294,7 +6294,7 @@ impl Root {
         ));
 
         let engine_card = theme::card(vstack(
-            16.0,
+            theme::SP_16,
             vec![
                 theme::strong("Engine"),
                 field("Models folder", text_field(&s.models_dir, Msg::SetModelsDir)),
@@ -6310,11 +6310,15 @@ impl Root {
                     "ROCm path (empty = unset)",
                     text_field(&s.rocm_path, Msg::SetRocm),
                 ),
-                hrow(10.0, actions),
+                // Issue #74: action-row gap 10 -> SP_12. SP_12 (12px)
+                // chosen over SP_8 for clearer visual separation between
+                // the Save / Reset / Restart actions (Restart is
+                // destructive-adjacent). Both are on the 4px grid.
+                hrow(theme::SP_12, actions),
             ],
         ));
         let chat_card = theme::card(vstack(
-            16.0,
+            theme::SP_16,
             vec![
                 theme::strong("Chat"),
                 field(
@@ -6364,7 +6368,7 @@ impl Root {
             View::from(chat_card),
             note,
         ];
-        self.page_scroll(content, 830.0)
+        self.page_scroll(content, 832.0)
     }
 
     /// Scrollable page body: generous padding, content centered up to
