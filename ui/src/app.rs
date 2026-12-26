@@ -36,7 +36,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const REDUCED_STATS_INTERVAL_MS: u64 = 2000;
 const SIDEBAR_WIDTH: f64 = 260.0;
 const RAIL_WIDTH: f64 = 72.0;
-const CONTENT_WIDTH: f64 = 990.0;
+const CONTENT_WIDTH: f64 = 992.0;
 
 const PRESETS: [(&str, Option<f64>, Option<f64>); 4] = [
     ("Default", None, None),
@@ -5151,9 +5151,11 @@ impl Root {
             Border::new()
                 .background(theme::SURFACE)
                 .border_brush(theme::LINE)
-                .border_thickness(Thickness::uniform(1.0))
+                .border_thickness(Thickness::uniform(theme::HAIRLINE))
                 .corner_radius(CornerRadius::uniform(theme::R_CONTAINER))
-                .padding(Thickness::new(15.0, 10.0, 15.0, 10.0))
+                // Issue #73: 15->SP_16 horizontal, 10->SP_12 vertical
+                // (stock WinUI ~12px control padding, #72 composer precedent).
+                .padding(Thickness::new(theme::SP_16, theme::SP_12, theme::SP_16, theme::SP_12))
                 .content(View::from(
                     Grid::new()
                         .columns([
@@ -5162,7 +5164,7 @@ impl Root {
                             GridLength::Auto,
                             GridLength::Auto,
                         ])
-                        .column_spacing(12.0)
+                        .column_spacing(theme::SP_12)
                         .children((
                             cell(folder_icon, 0),
                             cell(folder_text, 1),
@@ -5206,15 +5208,16 @@ impl Root {
                     .font_size(14.0)
                     .foreground(theme::INK_MUTED)
                     .text_wrapping(TextWrapping::Wrap)
-                    .padding(Thickness::uniform(20.0)),
+                    .padding(Thickness::uniform(theme::SP_20)),
             ));
         }
         content.push(View::from(
             Border::new()
                 .background(theme::SURFACE)
                 .border_brush(theme::LINE)
-                .border_thickness(Thickness::uniform(1.0))
-                .corner_radius(CornerRadius::uniform(16.0))
+                .border_thickness(Thickness::uniform(theme::HAIRLINE))
+                // Issue #73: 16->R_CONTAINER (overlay/container radius).
+                .corner_radius(CornerRadius::uniform(theme::R_CONTAINER))
                 .content(vstack(0.0, rows)),
         ));
 
@@ -5231,9 +5234,10 @@ impl Root {
         let icon = View::from(
             Border::new()
                 .background(theme::ACCENT_TINT)
-                .corner_radius(CornerRadius::uniform(12.0))
-                .width(40.0)
-                .height(40.0)
+                // Issue #73: 12->R_CONTAINER; 40x40 -> SP_40 (token scale).
+                .corner_radius(CornerRadius::uniform(theme::R_CONTAINER))
+                .width(theme::SP_40)
+                .height(theme::SP_40)
                 .vertical_alignment(VerticalAlignment::Center)
                 .content(View::from(
                     TextBlock::new()
@@ -5270,19 +5274,23 @@ impl Root {
             // ContentDialog), disabled while a load/unload/generation is in flight.
             let label = if self.unloading { "Unloading…" } else { "Unload" };
             hrow(
-                10.0,
+                theme::SP_12,
                 vec![
                     View::from(
                         Border::new()
                             .background(theme::ACCENT_TINT)
-                            .corner_radius(CornerRadius::uniform(15.0))
-                            .padding(Thickness::new(12.0, 0.0, 12.0, 0.0))
-                            .height(30.0)
+                            // Issue #73 / epic O4 (absorbing the #97 badge
+                            // item): fully-rounded pill via r_pill(height),
+                            // the #71 status_pill pattern; height H_CONTROL
+                            // matches the adjacent Load/Unload button.
+                            .corner_radius(CornerRadius::uniform(theme::r_pill(theme::H_CONTROL)))
+                            .padding(Thickness::new(theme::SP_12, 0.0, theme::SP_12, 0.0))
+                            .height(theme::H_CONTROL)
                             .vertical_alignment(VerticalAlignment::Center)
                             .content(hrow(
-                                6.0,
+                                theme::SP_8,
                                 vec![
-                                    theme::dot(theme::ACCENT, 7.0),
+                                    theme::dot(theme::ACCENT, theme::SP_8),
                                     theme::text("Loaded", 13.0, theme::ACCENT_TEXT, FontWeight::SEMI_BOLD),
                                 ],
                             )),
@@ -5290,8 +5298,11 @@ impl Root {
                     View::from(
                         Button::new()
                             .content(theme::text(label, 14.0, theme::INK, FontWeight::SEMI_BOLD))
-                            .height(36.0)
-                            .padding(Thickness::new(18.0, 0.0, 18.0, 0.0))
+                            // Issue #73: 36->H_CONTROL (standard 32px control
+                            // height, matches the secondary_button builder);
+                            // 18->SP_16 horizontal padding.
+                            .height(theme::H_CONTROL)
+                            .padding(Thickness::new(theme::SP_16, 0.0, theme::SP_16, 0.0))
                             .vertical_alignment(VerticalAlignment::Center)
                             .is_enabled(unload_enabled(self.loading, self.generating, self.unloading))
                             .resource_overrides(theme::secondary_resources())
@@ -5308,8 +5319,9 @@ impl Root {
             View::from(
                 Button::new()
                     .content(theme::text(label, 14.0, theme::ACCENT_INK, FontWeight::BOLD))
-                    .height(36.0)
-                    .padding(Thickness::new(18.0, 0.0, 18.0, 0.0))
+                    // Issue #73: 36->H_CONTROL, 18->SP_16 (same as Unload).
+                    .height(theme::H_CONTROL)
+                    .padding(Thickness::new(theme::SP_16, 0.0, theme::SP_16, 0.0))
                     .vertical_alignment(VerticalAlignment::Center)
                     .is_enabled(!self.loading && !self.generating)
                     .resource_overrides(theme::primary_resources())
@@ -5352,14 +5364,17 @@ impl Root {
         let fit_badge = View::from(
             Border::new()
                 .background(fit_bg)
-                .corner_radius(CornerRadius::uniform(12.0))
-                .padding(Thickness::new(10.0, 0.0, 10.0, 0.0))
-                .height(24.0)
+                // Issue #73 / epic O4: compact pill via r_pill(SP_24)
+                // (r_pill(24)=12, same shape as before, now token-driven);
+                // 10->SP_8 padding, 6->SP_4 dot and inner gap (compact badge).
+                .corner_radius(CornerRadius::uniform(theme::r_pill(theme::SP_24)))
+                .padding(Thickness::new(theme::SP_8, 0.0, theme::SP_8, 0.0))
+                .height(theme::SP_24)
                 .vertical_alignment(VerticalAlignment::Center)
                 .content(hrow(
-                    6.0,
+                    theme::SP_4,
                     vec![
-                        theme::dot(fit_dot, 6.0),
+                        theme::dot(fit_dot, theme::SP_4),
                         theme::text(fit_label, 12.0, fit_fg, FontWeight::SEMI_BOLD),
                     ],
                 )),
@@ -5373,13 +5388,13 @@ impl Root {
                     GridLength::Auto,
                     GridLength::Auto,
                 ])
-                .column_spacing(15.0)
+                .column_spacing(theme::SP_16)
                 .children((
                     cell(icon, 0),
                     cell(name, 1),
                     cell(
                         hrow(
-                            10.0,
+                            theme::SP_8,
                             vec![
                                 theme::text(size, 13.0, theme::INK_SOFT, FontWeight::SEMI_BOLD),
                                 fit_badge,
@@ -5396,9 +5411,11 @@ impl Root {
                 .border_thickness(if i == 0 {
                     Thickness::uniform(0.0)
                 } else {
-                    Thickness::new(0.0, 1.0, 0.0, 0.0)
+                    Thickness::new(0.0, theme::HAIRLINE, 0.0, 0.0)
                 })
-                .padding(Thickness::new(18.0, 14.0, 18.0, 14.0))
+                // Issue #73: 18->SP_16 horizontal (matches button padding),
+                // 14->SP_12 vertical (compact rows).
+                .padding(Thickness::new(theme::SP_16, theme::SP_12, theme::SP_16, theme::SP_12))
                 .content(row),
         )
     }
