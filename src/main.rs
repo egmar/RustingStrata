@@ -6780,13 +6780,16 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
     Ok((next, ctx))
 }
 
-/// The side panel's device memory, expert cache and MTP counts, and every slot's record for `GET /slots`.
+/// The side panel's device memory, GPU utilization, expert cache and MTP counts, and every slot's record for `GET /slots`.
 fn gpu_stats(r: &Runner, s: &mut serve::Stats) {
     match r {
         Runner::Gpu(g) => { gpu_model_stats(g, s); publish_slots(g, s); }
         Runner::Own(_) => s.vram = rusting_strata::deepseek::mat::dev_stats().and_then(|d| d.2),
         _ => {}
     }
+    // The GPU's compute utilization on the same cadence as `vram` (see `Stats::gpu_util_pct`): this process's
+    // engines only, so the CPU backend and an external server (`Slot`) read `None`.
+    s.gpu_util_pct = if matches!(r, Runner::Gpu(_) | Runner::Own(_)) { serve::gpu_util() } else { None };
 }
 
 /// What a model outside the main engine leaves in the process: the GPUs of `deepseek::mat` and the `STRATA_*`

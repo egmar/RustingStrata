@@ -937,12 +937,13 @@ fn stats_keep_totals_across_loads() {
         s.record(Last { at: i, prompt_tokens: 10, cached_tokens: 4, completion_tokens: 2, finish: "stop".into(), ..Default::default() });
     }
     s.vram = Some((1, 2));
+    s.gpu_util_pct = Some(50.0);
     s.kv_host_bytes = Some(9);
     s.kv_cache = Some((1, 1));
     s.unload(Some("b".into()));
     assert_eq!((s.requests, s.prompt_tokens, s.cached_tokens, s.completion_tokens), (45, 450, 180, 90));
     assert_eq!((s.recent.len(), s.recent[0].at), (40, 5));
-    assert!(s.loading && s.vram.is_none() && s.model.as_deref() == Some("b"));
+    assert!(s.loading && s.vram.is_none() && s.gpu_util_pct.is_none() && s.model.as_deref() == Some("b"));
     assert!(s.kv_host_bytes.is_none() && s.kv_cache.is_none(), "per-model counters reset on a load");
     s.unload(None);
     assert!(!s.loading && s.model.is_none() && s.requests == 45);
@@ -971,6 +972,41 @@ fn prometheus_exposes_the_live_decode_rate() {
     s.refresh_live();
     let p = s.prometheus(0, 1);
     assert!((rate(&p).unwrap() - 20.0).abs() < 4.0, "{p}");
+}
+
+#[test]
+fn prometheus_exposes_gpu_util_only_when_measured() {
+    use rusting_strata::serve::Stats;
+    let mut s = Stats::default();
+    let p = s.prometheus(0, 1);
+    assert!(!p.contains("gpu_util"), "absent while unmeasured: {p}");
+    s.gpu_util_pct = Some(37.5);
+    let p = s.prometheus(0, 1);
+    assert!(p.contains("# HELP strata_gpu_util_pct "), "{p}");
+    assert!(p.contains("# TYPE strata_gpu_util_pct gauge\nstrata_gpu_util_pct 37.5\n"), "{p}");
+    s.gpu_util_pct = None;
+    assert!(!s.prometheus(0, 1).contains("gpu_util"), "absent again once unmeasured");
+}
+
+#[test]
+fn stats_serialize_gpu_util_pct_as_null_when_unmeasured() {
+    use rusting_strata::serve::Stats;
+    // The /api/stats contract the UI's gauge card keys on: null where the backend cannot measure it.
+    let v = serde_json::to_value(Stats::default()).unwrap();
+    assert!(v["gpu_util_pct"].is_null(), "{v}");
+    let mut s = Stats::default();
+    s.gpu_util_pct = Some(42.25);
+    let v = serde_json::to_value(&s).unwrap();
+    assert_eq!(v["gpu_util_pct"].as_f64(), Some(42.25), "{v}");
+}
+
+#[test]
+fn gpu_util_is_a_percentage_when_measured() {
+    // Environment-dependent by design: None where no counter exists (non-Windows, no GPU), a 0-100 reading
+    // where one does; either way it exercises the sampler without panicking.
+    if let Some(u) = rusting_strata::serve::gpu_util() {
+        assert!((0.0..=100.0).contains(&u), "{u}");
+    }
 }
 
 #[test]

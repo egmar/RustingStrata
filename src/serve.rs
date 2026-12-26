@@ -1335,6 +1335,10 @@ pub struct Stats {
     pub efforts: Vec<String>,
     /// Device memory in use and in total, measured after the load and after each request.
     pub vram: Option<(u64, u64)>,
+    /// The GPU's compute utilization in percent (0-100) attributable to this process, measured on the same
+    /// cadence as `vram` (after the load and after each request, never in the token loop); `None` where it
+    /// cannot be measured — the CPU backend, an external server, or no usable counter (see `gpu_util`).
+    pub gpu_util_pct: Option<f64>,
     /// Host RAM cap in bytes (`total - --ram-margin`, or `--max-ram`); `None` if undetectable.
     pub ram_cap: Option<u64>,
     /// MoE expert cache hits and misses, and speculative drafts tried and accepted, since the model loaded.
@@ -1588,7 +1592,7 @@ impl Default for Stats {
         Stats {
             model: None, file: String::new(), loading: false, unloaded: false, backend: String::new(),
             device: String::new(), ctx: 0, ctx_train: None, slots: 0, own: false, efforts: Vec::new(),
-            vram: None, ram_cap: None, experts: None, drafts: None, draft_kind: None, kv_host_bytes: None, kv_cache: None,
+            vram: None, gpu_util_pct: None, ram_cap: None, experts: None, drafts: None, draft_kind: None, kv_host_bytes: None, kv_cache: None,
             busy: 0, live_tokens: 0, slot_list: Vec::new(),
             state: "idle", live_prompt: 0, live_prompt_read: 0, live_prefill_tok_s: 0.0, live_decode_tok_s: 0.0,
             prefill_base: 0, prefill_started: None, decode_base: 0, decode_started: None,
@@ -1724,6 +1728,11 @@ impl Stats {
         // The live decode rate is a float and `m` takes u64, so this gauge is written out directly, after `m`'s
         // last use. It is always present (0 while idle), so a scraper can read it unconditionally.
         s += &format!("# HELP strata_live_decode_tok_s Reply tokens decoded per second since the decode phase began; 0 while idle.\n# TYPE strata_live_decode_tok_s gauge\nstrata_live_decode_tok_s {}\n", self.live_decode_tok_s);
+        // The GPU utilization is a float too, written directly after `m`'s last use; present only when it was
+        // measured, so a scraper sees the gauge appear and disappear with the backend.
+        if let Some(u) = self.gpu_util_pct {
+            s += &format!("# HELP strata_gpu_util_pct GPU compute utilization of this process in percent (0-100).\n# TYPE strata_gpu_util_pct gauge\nstrata_gpu_util_pct {u}\n");
+        }
         s
     }
 
@@ -1786,6 +1795,88 @@ pub fn system() -> Value {
     #[cfg(not(any(target_os = "linux", windows)))]
     let _ = cpu_pct;
     v
+}
+
+/// The GPU compute utilization of this process in percent (0-100), or `None` where it cannot be measured.
+/// Sampled on the same cadence as `Stats::vram` — after the load and after each request, never in the token
+/// loop. The source is chosen per platform:
+/// - Windows: the PDH `GPU Engine(*)\Utilization Percentage` counters, kept to this process's instances
+///   (`pid_<pid>_...` in the instance name) and reduced to the busiest engine — the per-process GPU number
+///   Task Manager shows. This is an OS-level source, so it serves the HIP and Vulkan backends alike: the
+///   Windows ROCm (TheRock) runtime ships no rocm-smi and the HIP runtime exposes no utilization query.
+///   An external server (`Runner::Slot`) is not attributed to this process and reads `None`.
+/// - Elsewhere: `None` for now; rocm-smi would be the HIP source on Linux.
+/// The PDH query stays open between samples because those counters are interval counters: a reading is the
+/// utilization over the time since the previous sample, so the value sampled after a request covers it.
+pub fn gpu_util() -> Option<f64> {
+    #[cfg(windows)]
+    return windows_gpu_util();
+    #[cfg(not(windows))]
+    None
+}
+
+/// The Windows source behind [`gpu_util`]: this process's PDH `GPU Engine` counters.
+#[cfg(windows)]
+fn windows_gpu_util() -> Option<f64> {
+    // PDH_FMT_COUNTERVALUE: a DWORD status, padding, then the 8-byte union read as the double.
+    #[repr(C)]
+    struct FmtValue { status: u32, _pad: u32, double: f64 }
+    // PDH_FMT_COUNTERVALUE_ITEM_A: the instance name, then the value.
+    #[repr(C)]
+    struct FmtItem { name: *const u8, value: FmtValue }
+    #[link(name = "pdh")]
+    unsafe extern "system" {
+        fn PdhOpenQueryA(source: *const u8, user: usize, query: *mut usize) -> i32;
+        fn PdhAddEnglishCounterA(query: usize, path: *const u8, user: usize, counter: *mut usize) -> i32;
+        fn PdhCollectQueryData(query: usize) -> i32;
+        fn PdhGetFormattedCounterArrayA(counter: usize, format: u32, size: *mut u32, count: *mut u32, buf: *mut u8) -> i32;
+        fn PdhCloseQuery(query: usize) -> i32;
+    }
+    const PDH_FMT_DOUBLE: u32 = 0x200;
+    const PDH_MORE_DATA: u32 = 0x800007D2;
+    struct Query { handle: usize, counter: usize }
+    static QUERY: std::sync::Mutex<Option<Query>> = std::sync::Mutex::new(None);
+
+    let mut q = QUERY.lock().ok()?;
+    if q.is_none() {
+        let (mut handle, mut counter) = (0usize, 0usize);
+        // Real-time source (null) and the wildcard path; the priming collection gives the interval counters
+        // the first of the two collections a reading needs.
+        if unsafe { PdhOpenQueryA(std::ptr::null(), 0, &mut handle) } < 0 { return None; }
+        let path = b"\\GPU Engine(*)\\Utilization Percentage\0";
+        if unsafe { PdhAddEnglishCounterA(handle, path.as_ptr(), 0, &mut counter) } < 0 { unsafe { PdhCloseQuery(handle) }; return None; }
+        unsafe { PdhCollectQueryData(handle) };
+        *q = Some(Query { handle, counter });
+    }
+    let query = q.as_ref().unwrap();
+    if unsafe { PdhCollectQueryData(query.handle) } < 0 { return None; }
+    // The instance set grows as processes touch the GPU, so the sizing call can report PDH_MORE_DATA again:
+    // retry a few times before giving up on this sample.
+    for _ in 0..4 {
+        let (mut size, mut count) = (0u32, 0u32);
+        let st = unsafe { PdhGetFormattedCounterArrayA(query.counter, PDH_FMT_DOUBLE, &mut size, &mut count, std::ptr::null_mut()) };
+        if st < 0 && st as u32 != PDH_MORE_DATA { return None; }
+        if size == 0 { return None; }
+        let mut buf = vec![0u8; size as usize];
+        let st = unsafe { PdhGetFormattedCounterArrayA(query.counter, PDH_FMT_DOUBLE, &mut size, &mut count, buf.as_mut_ptr()) };
+        if st as u32 == PDH_MORE_DATA { continue; }
+        if st < 0 { return None; }
+        // Keep this process's engines (`pid_<pid>_` in the instance name) and take the busiest: engines
+        // overlap, so the max, not the sum, is the GPU-busy number (Task Manager's per-process column).
+        let prefix = format!("pid_{}_", std::process::id());
+        let items = buf.as_ptr() as *const FmtItem;
+        let mut best: Option<f64> = None;
+        for i in 0..count as usize {
+            let item = unsafe { &*items.add(i) };
+            if item.value.status > 1 { continue; } // PDH_CSTATUS_VALID_DATA (0) or NEW_DATA (1) only
+            let name = unsafe { std::ffi::CStr::from_ptr(item.name as *const std::ffi::c_char) }.to_string_lossy();
+            if !name.contains(&prefix) { continue; }
+            let v = item.value.double;
+            if v.is_finite() { best = Some(best.map_or(v, |b| b.max(v))); }
+        }
+        return best.map(|v| v.clamp(0.0, 100.0));
+    }
+    None
 }
 
 /// llama.cpp's `POST /tokenize`: `{"content", "add_special", "with_pieces"}` to `{"tokens": [id, ...]}`, or with
