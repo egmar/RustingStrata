@@ -2934,22 +2934,11 @@ impl Component for Root {
             .unwrap_or_else(|| "RustingStrata".into());
         let root = View::from(
             Grid::new()
-                .rows([GridLength::Auto, GridLength::Star(1.0)])
+                .columns([GridLength::Pixel(sidebar_w), GridLength::Star(1.0)])
                 .background(theme::BG)
                 .children((
-                    cell_at(self.top_bar(context), 0, 0),
-                    cell_at(
-                        View::from(
-                            Grid::new()
-                                .columns([GridLength::Pixel(sidebar_w), GridLength::Star(1.0)])
-                                .children((
-                                    cell(self.sidebar(context), 0),
-                                    cell(self.main_column(context), 1),
-                                )),
-                        ),
-                        1,
-                        0,
-                    ),
+                    cell(self.sidebar(context), 0),
+                    cell(self.main_column(context), 1),
                 )),
         )
         .content_dialog(self.dialog_view(context));
@@ -3733,18 +3722,21 @@ impl Root {
         )
     }
 
-    // ----- top bar (issue #105) -----
+    // ----- sidebar header (issue #110) -----
 
-    /// Full-width top row above the sidebar/main-column split. Issue #105 /
-    /// epic #103: the in-client brand row (strata logo + "RustingStrata"
-    /// text) is removed — app identity lives in the OS title bar via
-    /// window_frame title + visuals.icon (icon.ico next to the exe). The
-    /// sidebar hide/show toggle is the sole icon on the left; the chat
-    /// search toggle is on the right. Back/forward icons are deferred
-    /// pending user clarification (navigation history vs page switching).
+    /// Sidebar-local header block. Issue #110 / epic #103, review-cycle-2
+    /// ruling 2: the full-width in-client top bar (#105) is removed and the
+    /// content view takes the full right side, full height below the OS title
+    /// bar. The sidebar hide/show toggle and the chat search toggle move into
+    /// ONE block on the sidebar's top row — toggle leftmost — spanning the
+    /// sidebar width only. Msg wiring and automation_name values are unchanged
+    /// ("Toggle sidebar" / "Search chats"); back/forward icons stay deferred.
     /// Explicit automation_name (issue #90 pattern): icon-only content
     /// propagates no UIA name, and the actions must stay UIA reachable.
-    fn top_bar(&self, context: &mut ViewContext<Self>) -> View {
+    /// Rail mode (72px): both 32px buttons stay side by side, horizontally
+    /// centered (32 + SP_4 + 32 = 68 <= 72), so the toggle remains reachable
+    /// and search stays toggleable while collapsed.
+    fn sidebar_header(&self, context: &mut ViewContext<Self>) -> View {
         let rail = !self.sidebar_open;
         let pane_button = View::from(
             Button::new()
@@ -3776,18 +3768,25 @@ impl Root {
         );
         View::from(
             Border::new()
-                .background(theme::SURFACE)
                 .border_brush(theme::LINE)
                 .border_thickness(Thickness::new(0.0, 0.0, 0.0, theme::HAIRLINE))
                 .height(theme::SP_64)
-                .padding(Thickness::new(theme::SP_20, 0.0, theme::SP_20, 0.0))
+                .padding(if rail {
+                    Thickness::uniform(0.0)
+                } else {
+                    Thickness::new(theme::SP_12, 0.0, theme::SP_12, 0.0)
+                })
                 .content(View::from(
                     Grid::new()
-                        .columns([GridLength::Star(1.0), GridLength::Auto])
-                        .children((
-                            cell(hrow(0.0, vec![pane_button]), 0),
-                            cell(search_button, 1),
-                        )),
+                        .children((cell(
+                            hrow(theme::SP_4, vec![pane_button, search_button]),
+                            0,
+                        ),))
+                        .horizontal_alignment(if rail {
+                            HorizontalAlignment::Center
+                        } else {
+                            HorizontalAlignment::Left
+                        }),
                 )),
         )
     }
@@ -3800,15 +3799,14 @@ impl Root {
         // Scrollable middle: Chats header row + Chats list. Issue #104: the
         // emerald "+ New chat" button is replaced by a + icon action on the
         // Chats header row, reusing Msg::NewSession so the behavior is
-        // identical to the removed button. Placement: LEFT of the "Chats"
-        // label, so the action does not depend on the search icon staying on
-        // this row - sibling issue #105 moves the search icon to the top row
-        // and must not disturb the + icon. Explicit automation_name (issue
-        // #90 pattern): icon-only content propagates no UIA name, and the
-        // action must stay UIA/keyboard reachable. The collapsed rail keeps
-        // the same + icon button at the top of the scroll area, restyled
-        // from emerald primary to the standard icon button so no emerald
-        // remains anywhere in the sidebar.
+        // identical to the removed button. Issue #110 (review-cycle-2 ruling
+        // 1): the + icon sits at the RIGHT end of the Chats row, the "Chats"
+        // label on the left. Explicit automation_name (issue #90 pattern):
+        // icon-only content propagates no UIA name, and the action must stay
+        // UIA/keyboard reachable. The collapsed rail keeps the same + icon
+        // button at the top of the scroll area, restyled from emerald primary
+        // to the standard icon button so no emerald remains anywhere in the
+        // sidebar.
         let mut items: Vec<View> = Vec::new();
         let new_chat_button = View::from(
             Button::new()
@@ -3832,17 +3830,21 @@ impl Root {
                     .horizontal_alignment(HorizontalAlignment::Center),
             ));
         } else {
-            // Chats header row: + new-chat icon (issue #104) at the LEFT of
-            // the "Chats" label. Issue #105 moved the search toggle to the
-            // full-width top bar, so this row is now just + and the label.
+            // Chats header row (issue #110, ruling 1): "Chats" label on the
+            // LEFT, + new-chat icon at the RIGHT end of the row. The search
+            // toggle lives in the sidebar header block above (issue #110),
+            // not on this row.
             items.push(View::from(
                 Grid::new()
-                    .columns([GridLength::Auto, GridLength::Star(1.0)])
+                    .columns([GridLength::Star(1.0), GridLength::Auto])
                     .children((
-                        cell(new_chat_button, 0),
-                        cell(theme::group_label("Chats"), 1),
+                        cell(theme::group_label("Chats"), 0),
+                        cell(new_chat_button, 1),
                     )),
             ));
+            // Issue #110 decision: the search box stays inside the scroll
+            // area, directly under the Chats row and above the list it
+            // filters (it does not render in rail mode, same as before).
             if self.search_open {
                 items.push(View::from(
                     AutoSuggestBox::new()
@@ -3917,10 +3919,15 @@ impl Root {
                 .border_thickness(Thickness::new(0.0, 0.0, theme::HAIRLINE, 0.0))
                 .content(View::from(
                     Grid::new()
-                        .rows([GridLength::Star(1.0), GridLength::Auto])
+                        .rows([
+                            GridLength::Auto,
+                            GridLength::Star(1.0),
+                            GridLength::Auto,
+                        ])
                         .children((
-                            cell_at(scroll, 0, 0),
-                            cell_at(foot_panel, 1, 0),
+                            cell_at(self.sidebar_header(context), 0, 0),
+                            cell_at(scroll, 1, 0),
+                            cell_at(foot_panel, 2, 0),
                         )),
                 )),
         )
