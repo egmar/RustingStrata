@@ -134,6 +134,14 @@ pub enum Msg {
     /// Issue #16: pause/resume the stats/slots poll. Runtime state only —
     /// not persisted; the cadence choice is.
     TogglePollPause,
+    /// Issue #90: toggle the Monitor bottom drawer (the engine-log pane).
+    /// Runtime state only — not persisted; closed by default.
+    ToggleLogDrawer,
+    /// Issue #90: a snapshot of the engine's live log ring buffer, polled on
+    /// the 100 ms UI tick while the drawer is open. Carries the poll epoch so
+    /// in-flight snapshots from a previous engine are dropped (the issue #15
+    /// Stats/Slots pattern).
+    EngineLog(u64, Vec<String>),
     /// Issue #16: the cadence auto-save round-trip finished; Ok carries the
     /// exact snapshot written so `last_saved` re-syncs without touching the
     /// rest of the form (issue #27 badge semantics preserved).
@@ -445,6 +453,12 @@ pub struct Root {
     /// Transcript auto-scroll (issue #53): follow state, metrics observation
     /// and the `ScrollView` element reference.
     transcript_scroll: TranscriptScroll,
+    /// Issue #90: the Monitor bottom drawer — the latest engine-log snapshot,
+    /// the open state (runtime only, closed by default, not persisted) and
+    /// the pane's own auto-scroll follow state (#53 pattern).
+    engine_log: Vec<String>,
+    log_drawer_open: bool,
+    log_scroll: TranscriptScroll,
     /// Issue #66: focus handle for the composer TextBox — a suggestion card
     /// click returns keyboard focus to the composer after prefilling
     /// (reactor 0.101 `ElementRef::request_focus`).
@@ -498,6 +512,8 @@ fn describe(m: &Msg) -> String {
         Msg::ToggleRecentAll => "toggle-recent-all".into(),
         Msg::SetMonitorCadence(ms) => format!("set-monitor-cadence {ms}"),
         Msg::TogglePollPause => "toggle-poll-pause".into(),
+        Msg::ToggleLogDrawer => "toggle-log-drawer".into(),
+        Msg::EngineLog(..) => "engine-log".into(),
         Msg::MonitorCadenceSaved(Ok(_)) => "monitor-cadence-saved".into(),
         Msg::MonitorCadenceSaved(Err(e)) => format!("monitor-cadence-save-err {e}"),
         Msg::SetModelsDir(_) => "set-models-dir".into(),
@@ -1586,6 +1602,42 @@ fn slots_empty_message(state: &SlotsEmptyState) -> String {
     }
 }
 
+/// Issue #90: how many of the newest log lines the drawer renders.
+const LOG_TAIL: usize = 18;
+
+/// Issue #90: the slice of log lines the drawer renders — the newest `cap`
+/// lines (all of them when fewer have arrived). Pure, unit-tested.
+fn log_tail(lines: &[String], cap: usize) -> &[String] {
+    if lines.len() > cap {
+        &lines[lines.len() - cap..]
+    } else {
+        lines
+    }
+}
+
+/// Issue #90: whether a log line reads as an error — rendered bold in the
+/// drawer. DECISION (documented for QA): case-insensitive match on the common
+/// error markers anywhere in the line ("error", "fatal", "panic"); the
+/// engine's lines are timestamped, so the marker is rarely at offset 0.
+/// Pure, unit-tested.
+fn log_line_is_error(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    lower.contains("error") || lower.contains("fatal") || lower.contains("panic")
+}
+
+/// Issue #90: the drawer body's placeholder when there are no lines to
+/// render — None when lines exist. Distinguishes "engine not running" from
+/// "running but silent yet". Pure, unit-tested.
+fn log_placeholder(engine_running: bool, line_count: usize) -> Option<&'static str> {
+    if line_count > 0 {
+        None
+    } else if engine_running {
+        Some("engine running — no output yet")
+    } else {
+        Some("engine not running — restart it to see its log")
+    }
+}
+
 /// One structured slot row for the Monitor slots card (issue #14): busy/idle
 /// dot and label, a context progress bar filling proportionally to
 /// `n_ctx_processed / n_ctx`, and the cache / evaluated token counts.
@@ -2136,6 +2188,9 @@ impl Component for Root {
             preview_notice_shown: false,
             preset: 0,
             transcript_scroll: TranscriptScroll::new(),
+            engine_log: Vec::new(),
+            log_drawer_open: false,
+            log_scroll: TranscriptScroll::new(),
             composer_focus: ElementRef::new(),
         }
     }
@@ -2148,6 +2203,7 @@ impl Component for Root {
                 | Msg::Stats(..)
                 | Msg::Slots(..)
                 | Msg::SessionFilter(_)
+                | Msg::EngineLog(..)
         ) {
             log_event(&describe(&message));
         }
@@ -2409,6 +2465,32 @@ impl Component for Root {
                 // recorded normally.
                 self.paused = !self.paused;
             }
+            Msg::ToggleLogDrawer => {
+                // Issue #90: plain show/hide (the slide animation is the #77
+                // spike). Opening re-follows the bottom (#53 pattern) so the
+                // newest lines are visible at once; the state is runtime-only
+                // and starts closed.
+                self.log_drawer_open = !self.log_drawer_open;
+                if self.log_drawer_open {
+                    self.log_scroll.reset();
+                }
+            }
+            Msg::EngineLog(epoch, lines) => {
+                // Issue #90: the 100 ms tick's log snapshot. Epoch-tagged like
+                // Stats/Slots so an in-flight snapshot from a previous engine
+                // is dropped; unchanged snapshots are not re-stored.
+                if epoch != self.poll_epoch {
+                    return;
+                }
+                if lines != self.engine_log {
+                    // One countable line per change in $STRATA_UI_LOG (the
+                    // poll-spawn pattern), so live-update latency stays
+                    // verifiable from the log; the per-tick message itself
+                    // stays out of the log (skip list above).
+                    log_event(&format!("engine-log {} lines", lines.len()));
+                    self.engine_log = lines;
+                }
+            }
             Msg::SetModelsDir(_) => {
                 apply_form_msg(&mut self.settings, &message);
                 // Typing makes the models folder the user's own value again.
@@ -2471,6 +2553,9 @@ impl Component for Root {
                     self.sessions.clear();
                     self.stats = None;
                     self.slots = None;
+                    // Issue #90: the new engine starts with an empty log
+                    // buffer; drop the previous engine's lines.
+                    self.engine_log = Vec::new();
                     // Issue #17: the metrics history resets with the stats.
                     self.history.clear();
                     self.stats_health = PollHealth::default();
@@ -3185,6 +3270,19 @@ impl Root {
             notice_elapsed,
         );
         self.transcript_scroll.poll();
+        self.log_scroll.poll();
+        // Issue #90: while the Monitor drawer is open, snapshot the engine's
+        // log ring buffer on this same 100 ms tick — off the UI thread via
+        // the same spawn pattern as the stats/slots polls below, and gated on
+        // the drawer so a closed drawer costs nothing. The snapshot takes the
+        // log mutex only for the clone (ProcessEngine::log_lines); the
+        // stats/slots cadence logic below is untouched.
+        if self.log_drawer_open {
+            if let Some(engine) = self.engine.clone() {
+                let epoch = self.poll_epoch;
+                context.spawn_background(move |_| Msg::EngineLog(epoch, engine.log_lines()));
+            }
+        }
         self.poll_timer = Some(context.set_local_timeout(POLL_INTERVAL, || Msg::Poll));
 
         // Issue #16: visibility-gated stats/slots poll. The user's cadence
@@ -5666,11 +5764,11 @@ impl Root {
         // poll (issue #15).
         if !self.engine_starting && self.engine.is_none() {
             content.push(self.engine_stopped_card(context));
-            return self.page_scroll(content, CONTENT_WIDTH);
+            return self.monitor_page(content, context);
         }
         if self.engine_starting {
             content.push(self.engine_starting_card());
-            return self.page_scroll(content, CONTENT_WIDTH);
+            return self.monitor_page(content, context);
         }
 
         // Engine identity/state card (issue #11) leads the readings.
@@ -5900,7 +5998,122 @@ impl Root {
             theme::card(vstack(8.0, slot_rows)).opacity(if slots_stale { 0.55 } else { 1.0 }),
         ));
 
-        self.page_scroll(content, CONTENT_WIDTH)
+        self.monitor_page(content, context)
+    }
+
+    /// Issue #90: the Monitor page wrapped with the Splash-style bottom
+    /// drawer — page content above, a drawer handle bar below it, and the
+    /// engine-log panel under the handle while open. Plain show/hide (the
+    /// slide animation is the #77 spike). Every monitor_view exit point
+    /// routes through here, so the handle is present in every engine state
+    /// (stopped, starting, running).
+    fn monitor_page(&self, content: Vec<View>, context: &mut ViewContext<Self>) -> View {
+        // Chevron glyphs as in the #59 Thoughts header (U+25B2/U+25BC are in
+        // segoeui.ttf).
+        let chevron = if self.log_drawer_open { "\u{25BC}" } else { "\u{25B2}" };
+        let handle = View::from(
+            Border::new()
+                .background(theme::SURFACE)
+                .border_brush(theme::LINE)
+                .border_thickness(Thickness::new(0.0, theme::HAIRLINE, 0.0, 0.0))
+                .padding(Thickness::new(theme::SP_12, 0.0, theme::SP_12, 0.0))
+                .content(View::from(
+                    Button::new()
+                        .content(hrow(
+                            theme::SP_8,
+                            vec![
+                                View::from(
+                                    TextBlock::new()
+                                        .text(chevron)
+                                        .font_size(9.0)
+                                        .foreground(theme::INK_MUTED)
+                                        .vertical_alignment(VerticalAlignment::Center),
+                                ),
+                                theme::text("Engine log", 13.0, theme::INK_SOFT, FontWeight::SEMI_BOLD),
+                            ],
+                        ))
+                        .padding(Thickness::new(theme::SP_8, theme::SP_4, theme::SP_8, theme::SP_4))
+                        .horizontal_alignment(HorizontalAlignment::Left)
+                        .resource_overrides(theme::nav_resources())
+                        // Issue #90: explicit UIA name — the StackPanel content
+                        // does not propagate one (reactor 0.101 Button has
+                        // automation_name via the attached-properties macro).
+                        .automation_name("Engine log")
+                        .on_click(context.message(Msg::ToggleLogDrawer)),
+                )),
+        );
+        let mut rows = vec![
+            cell_at(self.page_scroll(content, CONTENT_WIDTH), 0, 0),
+            cell_at(handle, 1, 0),
+        ];
+        let mut grid_rows = vec![GridLength::Star(1.0), GridLength::Auto];
+        if self.log_drawer_open {
+            rows.push(cell_at(self.log_drawer_view(), 2, 0));
+            grid_rows.push(GridLength::Auto);
+        }
+        View::from(Grid::new().rows(grid_rows).children(rows))
+    }
+
+    /// Issue #90: the drawer's engine-log panel — a fixed-height pane with
+    /// the newest [`LOG_TAIL`] log lines in Consolas. Auto-scrolls to the
+    /// newest line while the user stays at the bottom and pins when they
+    /// scroll up (the #53 ScrollView + ElementRef pattern, this pane's own
+    /// TranscriptScroll). DECISION: lines matching an error marker render
+    /// bold in the danger color (the issue's optional bold). A placeholder
+    /// shows when the engine is not running or has not emitted anything yet.
+    fn log_drawer_view(&self) -> View {
+        let body = match log_placeholder(self.engine.is_some(), self.engine_log.len()) {
+            Some(text) => View::from(
+                TextBlock::new()
+                    .text(text)
+                    .font_size(13.0)
+                    .foreground(theme::INK_MUTED)
+                    .padding(Thickness::new(theme::SP_16, theme::SP_12, theme::SP_16, theme::SP_12)),
+            ),
+            None => {
+                let lines: Vec<View> = log_tail(&self.engine_log, LOG_TAIL)
+                    .iter()
+                    .map(|line| {
+                        let error = log_line_is_error(line);
+                        View::from(
+                            TextBlock::new()
+                                .text(line.clone())
+                                .font_family("Consolas")
+                                .font_size(12.0)
+                                .foreground(if error { theme::DANGER } else { theme::INK_SOFT })
+                                .font_weight(if error { FontWeight::BOLD } else { FontWeight::NORMAL })
+                                .text_wrapping(TextWrapping::Wrap)
+                                .is_text_selection_enabled(true),
+                        )
+                    })
+                    .collect();
+                View::from(
+                    // Issue #53 pattern: ScrollView, not ScrollViewer — reactor
+                    // 0.101's ScrollViewer has no programmatic scroll; anchor
+                    // ratios NaN so the follow logic owns the offset.
+                    ScrollView::new()
+                        .content_orientation(ScrollingContentOrientation::Vertical)
+                        .vertical_scroll_bar_visibility(ScrollingScrollBarVisibility::Visible)
+                        .horizontal_scroll_bar_visibility(ScrollingScrollBarVisibility::Hidden)
+                        .vertical_anchor_ratio(f64::NAN)
+                        .horizontal_anchor_ratio(f64::NAN)
+                        .element_ref(self.log_scroll.element_ref())
+                        .content(View::from(
+                            Border::new()
+                                .padding(Thickness::new(theme::SP_12, theme::SP_8, theme::SP_12, theme::SP_8))
+                                .content(vstack(0.0, lines)),
+                        )),
+                )
+            }
+        };
+        View::from(
+            Border::new()
+                .background(theme::SURFACE)
+                .border_brush(theme::LINE)
+                .border_thickness(Thickness::new(0.0, theme::HAIRLINE, 0.0, 0.0))
+                .height(240.0)
+                .content(body),
+        )
     }
 
     // ----- settings page -----
@@ -8349,5 +8562,42 @@ mod tests {
         assert_eq!(h.unreachable, 0);
         assert_eq!(h.last_ok, Some(recovered_at));
         assert_eq!(h.last_http, None);
+    }
+
+    // ----- issue #90: Monitor engine-log drawer -----
+
+    #[test]
+    fn log_tail_keeps_the_newest_lines() {
+        let lines: Vec<String> = (0..30).map(|i| format!("line {i}")).collect();
+        let tail = log_tail(&lines, LOG_TAIL);
+        assert_eq!(tail.len(), LOG_TAIL);
+        assert_eq!(tail[0], "line 12");
+        assert_eq!(tail[LOG_TAIL - 1], "line 29");
+        // Fewer lines than the cap: all of them.
+        let few = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(log_tail(&few, LOG_TAIL), &few[..]);
+        // Empty stays empty.
+        assert!(log_tail(&[], LOG_TAIL).is_empty());
+    }
+
+    #[test]
+    fn log_line_error_markers_are_detected_case_insensitively() {
+        assert!(log_line_is_error("2025-01-01T00:00:00Z ERROR something failed"));
+        assert!(log_line_is_error("error: connect refused"));
+        assert!(log_line_is_error("Fatal: out of memory"));
+        assert!(log_line_is_error("thread 'main' panicked at src/main.rs:1:1"));
+        assert!(!log_line_is_error("2025-01-01T00:00:00Z INFO serving on 127.0.0.1:8080"));
+        assert!(!log_line_is_error(""));
+    }
+
+    #[test]
+    fn log_placeholder_distinguishes_stopped_from_silent() {
+        assert_eq!(
+            log_placeholder(false, 0),
+            Some("engine not running — restart it to see its log")
+        );
+        assert_eq!(log_placeholder(true, 0), Some("engine running — no output yet"));
+        assert_eq!(log_placeholder(true, 3), None);
+        assert_eq!(log_placeholder(false, 3), None);
     }
 }

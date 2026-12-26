@@ -20,6 +20,10 @@ const START_TIMEOUT: Duration = Duration::from_secs(60);
 const LOAD_TIMEOUT: Duration = Duration::from_secs(900);
 const UNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Issue #90: the live log ring buffer's cap in lines — once reached, the
+/// oldest line drops off the front on every push.
+const LOG_CAP: usize = 200;
+
 /// Issue #89: CREATE_NO_WINDOW — spawn the console-subsystem engine child
 /// without allocating a visible console window. Safe here because stdin is
 /// nulled and stdout/stderr are piped (the UI reads the child's log through
@@ -66,6 +70,18 @@ fn free_port() -> std::io::Result<u16> {
     Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
 }
 
+/// Issue #90: push one line into the log ring buffer, dropping the oldest
+/// line once [`LOG_CAP`] is reached. Extracted from the stdout/stderr reader
+/// threads so the cap behavior is unit-testable.
+fn push_log_line(log: &Mutex<VecDeque<String>>, line: String) {
+    if let Ok(mut l) = log.lock() {
+        if l.len() >= LOG_CAP {
+            l.pop_front();
+        }
+        l.push_back(line);
+    }
+}
+
 pub struct ProcessEngine {
     addr: String,
     child: Mutex<Option<Child>>,
@@ -110,12 +126,7 @@ impl ProcessEngine {
                         match reader.read_line(&mut line) {
                             Ok(0) => break,
                             Ok(_) => {
-                                if let Ok(mut l) = log.lock() {
-                                    if l.len() >= 200 {
-                                        l.pop_front();
-                                    }
-                                    l.push_back(line.trim_end().to_string());
-                                }
+                                push_log_line(&log, line.trim_end().to_string());
                             }
                             Err(_) => break,
                         }
@@ -161,6 +172,16 @@ impl ProcessEngine {
         self.log
             .lock()
             .map(|l| l.iter().rev().take(5).cloned().collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | "))
+            .unwrap_or_default()
+    }
+
+    /// Issue #90: a snapshot of the live log ring buffer for the Monitor
+    /// drawer's engine-log pane. The mutex is taken only for the clone —
+    /// never held across a render — and a poisoned lock reads as empty.
+    pub fn log_lines(&self) -> Vec<String> {
+        self.log
+            .lock()
+            .map(|l| l.iter().cloned().collect())
             .unwrap_or_default()
     }
 
@@ -1141,5 +1162,43 @@ mod tests {
         assert_eq!(list[0]["n_evaluated_tokens"].as_u64(), Some(33));
         assert_eq!(list[1]["id"].as_u64(), Some(1));
         assert_eq!(list[1]["is_processing"].as_bool(), Some(false));
+    }
+
+    /// Issue #90: the drawer's snapshot plumbing — log_lines returns the
+    /// buffer's lines in order as a clone (later pushes and snapshot
+    /// mutations leave the other side untouched), and empty when the engine
+    /// has emitted nothing.
+    #[test]
+    fn log_lines_snapshots_the_ring_buffer_in_order() {
+        let engine = test_engine("127.0.0.1:1".into());
+        assert!(engine.log_lines().is_empty());
+        {
+            let mut l = engine.log.lock().unwrap();
+            l.push_back("first".into());
+            l.push_back("second".into());
+        }
+        let snap = engine.log_lines();
+        assert_eq!(snap, vec!["first".to_string(), "second".to_string()]);
+        // A clone, not a live view: later buffer pushes don't change it...
+        engine.log.lock().unwrap().push_back("third".into());
+        assert_eq!(snap.len(), 2);
+        // ...and mutating a snapshot doesn't touch the buffer.
+        let mut snap2 = engine.log_lines();
+        snap2.clear();
+        assert_eq!(engine.log_lines().len(), 3);
+    }
+
+    /// Issue #90: the ring buffer caps at LOG_CAP lines, dropping the oldest
+    /// (the reader threads push through this same helper).
+    #[test]
+    fn push_log_line_caps_the_buffer_and_drops_the_oldest() {
+        let log = Mutex::new(VecDeque::new());
+        for i in 0..(LOG_CAP + 5) {
+            push_log_line(&log, format!("line {i}"));
+        }
+        let l = log.lock().unwrap();
+        assert_eq!(l.len(), LOG_CAP);
+        assert_eq!(l.front().map(String::as_str), Some("line 5"));
+        assert_eq!(l.back().map(String::as_str), Some("line 204"));
     }
 }
