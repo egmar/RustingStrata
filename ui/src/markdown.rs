@@ -59,6 +59,10 @@
 use windows_reactor::{RichText, RichTextHyperlink, RichTextInline, RichTextRun};
 
 use crate::artifacts::{self, Artifact};
+// Issue #75 orchestrator ruling A: markdown header sizes are named
+// content-typography exceptions (theme::MD_H1/H2/H3), sizes unchanged at
+// 20/18/16 — markdown renders user content, not app chrome.
+use crate::theme::{MD_H1, MD_H2, MD_H3};
 
 /// Rich text for one block, plus whether any inline is a hyperlink.
 ///
@@ -246,15 +250,15 @@ pub fn parse(md: &str) -> Vec<Block> {
         if let Some(rest) = trimmed.strip_prefix("### ") {
             flush_paragraph!();
             ordered_next = None;
-            blocks.push(Block::Header(inline_bold(rest), 16.0));
+            blocks.push(Block::Header(inline_bold(rest), MD_H3));
         } else if let Some(rest) = trimmed.strip_prefix("## ") {
             flush_paragraph!();
             ordered_next = None;
-            blocks.push(Block::Header(inline_bold(rest), 18.0));
+            blocks.push(Block::Header(inline_bold(rest), MD_H2));
         } else if let Some(rest) = trimmed.strip_prefix("# ") {
             flush_paragraph!();
             ordered_next = None;
-            blocks.push(Block::Header(inline_bold(rest), 20.0));
+            blocks.push(Block::Header(inline_bold(rest), MD_H1));
         } else if let Some((num, rest)) = ordered_marker(trimmed) {
             flush_paragraph!();
             let (mut runs, has_link) = inline_runs(rest);

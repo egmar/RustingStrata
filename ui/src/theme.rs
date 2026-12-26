@@ -101,12 +101,58 @@ pub const HAIRLINE: f64 = 1.0;
 
 // ----- text -----
 
+/// UI font family: Segoe UI Variable (epic #2 issue #8, resolved; ships with
+/// Win11 and matches stock WinUI). Issue #75 pins it at the theme::text()
+/// choke point below and at direct TextBlock sites in app.rs; input controls
+/// (TextBox/ComboBox/ContentDialog) keep the framework default, which is the
+/// same family on Win11. Glyph TextBlocks (chevrons) are deliberately not
+/// pinned: their codepoints were verified against segoeui.ttf, not Segoe UI
+/// Variable (WinUI font fallback covers any gap).
+pub const FONT_UI: &str = "Segoe UI Variable";
+/// Code font family: Cascadia Code (epic #2 open question O8, orchestrator
+/// ruling on issue #75). Only the Regular weight is registered system-wide,
+/// so bold code text renders faux-bold; QA verifies the rendering.
+pub const FONT_CODE: &str = "Cascadia Code";
+
+// ----- Fluent type ramp (epic #2, issue #75) -----
+/// Caption 12 — secondary text: stamps, badges, pill labels, table cells,
+/// form labels, hints, group labels.
+pub const FS_CAPTION: f64 = 12.0;
+/// Body 14 — primary text: message body, row and card titles, button
+/// labels, sentences. Body Strong is FS_BODY paired with
+/// FontWeight::SEMI_BOLD (see `strong()`); there is no separate size
+/// constant because the Strong variant shares Body's size.
+pub const FS_BODY: f64 = 14.0;
+/// Subtitle 20 — hero values (monitor metric readouts) and the loaded-model
+/// name; paired with SEMI_BOLD.
+pub const FS_SUBTITLE: f64 = 20.0;
+/// Title 28 — page titles; paired with SEMI_BOLD.
+pub const FS_TITLE: f64 = 28.0;
+/// Documented off-ramp exception (issue #75 acceptance criteria): the code
+/// font size. Code blocks and monospace tables keep the previous Consolas
+/// 12.5 so their density is unchanged under Cascadia Code; a monospace face
+/// does not sit on the Segoe UI Variable ramp.
+pub const FS_CODE: f64 = 12.5;
+
+// ----- markdown content typography (issue #75 orchestrator ruling A) -----
+/// Named exceptions to the Fluent ramp for markdown header levels, referenced
+/// by markdown.rs (Block::Header payloads) and rendered at app.rs Block::Header.
+/// Ruling A: sizes UNCHANGED (20/18/16) — markdown renders user content, not
+/// app chrome, and the ramp has no 16/18 step; collapsing ##/### to 14px would
+/// weaken header hierarchy inside chat bubbles. The pinning test
+/// markdown::tests::header_levels_map_to_font_sizes stays valid untouched.
+pub const MD_H1: f64 = 20.0;
+pub const MD_H2: f64 = 18.0;
+pub const MD_H3: f64 = 16.0;
+
 /// TextBlock with the Basalt type scale; vertically centered so it sits
-/// correctly inside horizontal rows.
+/// correctly inside horizontal rows. Issue #75: pins FONT_UI here — the
+/// single choke point most text flows through.
 pub fn text(content: impl AsRef<str>, size: f64, color: Color, weight: FontWeight) -> View {
     View::from(
         TextBlock::new()
             .text(content)
+            .font_family(FONT_UI)
             .font_size(size)
             .foreground(color)
             .font_weight(weight)
@@ -114,17 +160,22 @@ pub fn text(content: impl AsRef<str>, size: f64, color: Color, weight: FontWeigh
     )
 }
 
+/// Caption 12 muted medium label (issue #75: was 13px, snapped to the ramp).
 pub fn label(content: impl AsRef<str>) -> View {
-    text(content, 13.0, INK_MUTED, FontWeight::MEDIUM)
+    text(content, FS_CAPTION, INK_MUTED, FontWeight::MEDIUM)
 }
 
+/// Body Strong: Body 14 semibold, the Fluent emphasis style (issue #75:
+/// size unchanged, now named on the ramp).
 pub fn strong(content: impl AsRef<str>) -> View {
-    text(content, 14.0, INK, FontWeight::SEMI_BOLD)
+    text(content, FS_BODY, INK, FontWeight::SEMI_BOLD)
 }
 
-/// 11px uppercase muted group label, like `.navgroup__label`.
+/// Caption 12 muted group label, sentence case, like `.navgroup__label`
+/// (issue #75 / epic O7: was 11px uppercase; the to_ascii_uppercase
+/// transform is dropped per the orchestrator ruling).
 pub fn group_label(content: impl AsRef<str>) -> View {
-    text(content.as_ref().to_ascii_uppercase(), 11.0, INK_MUTED, FontWeight::MEDIUM)
+    text(content, FS_CAPTION, INK_MUTED, FontWeight::MEDIUM)
 }
 
 // ----- button resource overrides -----
@@ -332,5 +383,41 @@ mod tests {
             secondary_resources(),
             secondary_resources().set("ButtonBorderThemeThickness", Thickness::uniform(1.5))
         );
+    }
+
+    #[test]
+    fn fluent_type_ramp_values() {
+        // Issue #75: the ramp is Caption 12 / Body 14 / Subtitle 20 /
+        // Title 28, strictly increasing; Body Strong shares Body's size.
+        assert_eq!(FS_CAPTION, 12.0);
+        assert_eq!(FS_BODY, 14.0);
+        assert_eq!(FS_SUBTITLE, 20.0);
+        assert_eq!(FS_TITLE, 28.0);
+        assert!(FS_CAPTION < FS_BODY && FS_BODY < FS_SUBTITLE && FS_SUBTITLE < FS_TITLE);
+    }
+
+    #[test]
+    fn code_font_size_is_the_documented_off_ramp_exception() {
+        // Issue #75 acceptance: the only size outside the ramp is the code
+        // font's, kept at the previous Consolas 12.5 for density parity.
+        assert_eq!(FS_CODE, 12.5);
+    }
+
+    #[test]
+    fn font_families_are_the_issue_75_ruling_pins() {
+        assert_eq!(FONT_UI, "Segoe UI Variable");
+        assert_eq!(FONT_CODE, "Cascadia Code");
+    }
+
+    #[test]
+    fn markdown_header_sizes_are_named_content_exceptions() {
+        // Issue #75 ruling A: markdown header levels keep their 20/18/16
+        // hierarchy as named constants (content typography, not app chrome);
+        // the values are deliberately NOT on the Fluent ramp.
+        assert_eq!(MD_H1, 20.0);
+        assert_eq!(MD_H2, 18.0);
+        assert_eq!(MD_H3, 16.0);
+        assert!(MD_H1 > MD_H2 && MD_H2 > MD_H3);
+        assert!(MD_H3 > FS_BODY); // headers stay above body text
     }
 }

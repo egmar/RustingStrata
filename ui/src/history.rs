@@ -39,7 +39,8 @@ use std::collections::VecDeque;
 pub const HISTORY_CAPACITY: usize = 120;
 
 /// Issue #17: how many block characters wide a sparkline is drawn. Fits the
-/// ~280 px inner width of a Monitor gauge card at 14 px Consolas with margin.
+/// ~280 px inner width of a Monitor gauge card at 14 px Cascadia Code
+/// (issue #75: was Consolas) with margin.
 pub const SPARKLINE_COLUMNS: usize = 32;
 
 /// The block characters a sparkline is drawn with, lowest to highest level.

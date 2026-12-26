@@ -1688,12 +1688,12 @@ fn slot_row_view(row: &SlotRow) -> View {
         10.0,
         vec![
             theme::dot(dot_color, 8.0),
-            theme::text(text.title, 13.0, theme::INK, FontWeight::SEMI_BOLD),
-            theme::text(text.state, 12.0, state_ink, FontWeight::MEDIUM),
+            theme::text(text.title, theme::FS_BODY, theme::INK, FontWeight::SEMI_BOLD),
+            theme::text(text.state, theme::FS_CAPTION, state_ink, FontWeight::MEDIUM),
             bar,
-            theme::text(text.ctx, 12.0, theme::INK_SOFT, FontWeight::NORMAL),
-            theme::text(text.cache, 12.0, theme::INK_MUTED, FontWeight::NORMAL),
-            theme::text(text.eval, 12.0, theme::INK_MUTED, FontWeight::NORMAL),
+            theme::text(text.ctx, theme::FS_CAPTION, theme::INK_SOFT, FontWeight::NORMAL),
+            theme::text(text.cache, theme::FS_CAPTION, theme::INK_MUTED, FontWeight::NORMAL),
+            theme::text(text.eval, theme::FS_CAPTION, theme::INK_MUTED, FontWeight::NORMAL),
         ],
     )
 }
@@ -3556,7 +3556,8 @@ impl Root {
         let title_view = View::from(
             TextBlock::new()
                 .text(title)
-                .font_size(15.0)
+                .font_family(theme::FONT_UI)
+                .font_size(theme::FS_BODY)
                 .foreground(theme::INK)
                 .font_weight(FontWeight::SEMI_BOLD)
                 .text_trimming(TextTrimming::CharacterEllipsis)
@@ -3620,7 +3621,7 @@ impl Root {
                     theme::SP_8,
                     vec![
                         theme::dot(color, theme::SP_8),
-                        theme::text(label, 13.0, theme::INK_SOFT, FontWeight::MEDIUM),
+                        theme::text(label, theme::FS_CAPTION, theme::INK_SOFT, FontWeight::MEDIUM),
                     ],
                 )),
         )
@@ -3656,9 +3657,10 @@ impl Root {
                             View::from(
                                 TextBlock::new()
                                     .text("RustingStrata")
-                                    .font_size(15.0)
+                                    .font_family(theme::FONT_UI)
+                                    .font_size(theme::FS_BODY)
                                     .foreground(theme::INK)
-                                    .font_weight(FontWeight::BOLD)
+                                    .font_weight(FontWeight::SEMI_BOLD)
                                     .vertical_alignment(VerticalAlignment::Center)
                                     .margin(Thickness::new(theme::SP_12, 0.0, 0.0, 0.0)),
                             ),
@@ -3694,7 +3696,7 @@ impl Root {
                             .symbol(Symbol::Add)
                             .vertical_alignment(VerticalAlignment::Center),
                     ),
-                    theme::text("New chat", 14.0, theme::ACCENT_INK, FontWeight::BOLD),
+                    theme::text("New chat", theme::FS_BODY, theme::ACCENT_INK, FontWeight::SEMI_BOLD),
                 ],
             )
         };
@@ -3774,7 +3776,8 @@ impl Root {
                         } else {
                             "No matching chats"
                         })
-                        .font_size(13.0)
+                        .font_family(theme::FONT_UI)
+                        .font_size(theme::FS_CAPTION)
                         .foreground(theme::INK_MUTED)
                         .padding(Thickness::new(theme::SP_8, theme::SP_4, theme::SP_8, theme::SP_4)),
                 ));
@@ -3848,7 +3851,8 @@ impl Root {
         let title = View::from(
             TextBlock::new()
                 .text(s.title.clone())
-                .font_size(13.0)
+                .font_family(theme::FONT_UI)
+                .font_size(theme::FS_BODY)
                 .foreground(if current { theme::INK } else { theme::INK_MUTED })
                 .font_weight(if current {
                     FontWeight::SEMI_BOLD
@@ -3861,7 +3865,8 @@ impl Root {
         let stamp = View::from(
             TextBlock::new()
                 .text(relative_time(s.at, now_unix()))
-                .font_size(11.0)
+                .font_family(theme::FONT_UI)
+                .font_size(theme::FS_CAPTION)
                 .foreground(theme::INK_MUTED)
                 .text_trimming(TextTrimming::CharacterEllipsis),
         );
@@ -3991,7 +3996,8 @@ impl Root {
             stack.push(View::from(
                 TextBlock::new()
                     .text(e.clone())
-                    .font_size(11.0)
+                    .font_family(theme::FONT_UI)
+                    .font_size(theme::FS_CAPTION)
                     .foreground(theme::WARN)
                     .text_wrapping(TextWrapping::Wrap),
             ));
@@ -4088,7 +4094,8 @@ impl Root {
                             View::from(
                                 TextBlock::new()
                                     .text(name)
-                                    .font_size(13.0)
+                                    .font_family(theme::FONT_UI)
+                                    .font_size(theme::FS_BODY)
                                     .foreground(theme::INK)
                                     .font_weight(FontWeight::SEMI_BOLD)
                                     .text_trimming(TextTrimming::CharacterEllipsis),
@@ -4096,7 +4103,8 @@ impl Root {
                             View::from(
                                 TextBlock::new()
                                     .text(detail)
-                                    .font_size(12.0)
+                                    .font_family(theme::FONT_UI)
+                                    .font_size(theme::FS_CAPTION)
                                     .foreground(theme::INK_MUTED)
                                     .text_trimming(TextTrimming::CharacterEllipsis)
                                     .max_width(190.0),
@@ -4153,10 +4161,10 @@ impl Root {
                     ),
                     theme::text(
                         label,
-                        14.0,
+                        theme::FS_BODY,
                         if active { theme::INK } else { theme::INK_SOFT },
                         if active {
-                            FontWeight::BOLD
+                            FontWeight::SEMI_BOLD
                         } else {
                             FontWeight::MEDIUM
                         },
@@ -4205,7 +4213,8 @@ impl Root {
                 } else {
                     self.preview_title.clone()
                 })
-                .font_size(13.0)
+                .font_family(theme::FONT_UI)
+                .font_size(theme::FS_CAPTION)
                 .foreground(theme::INK_SOFT)
                 .text_trimming(TextTrimming::CharacterEllipsis)
                 .vertical_alignment(VerticalAlignment::Center),
@@ -4300,7 +4309,7 @@ impl Root {
                         .children(vec![
                             theme::text(
                                 "Live preview unavailable on this system",
-                                15.0,
+                                theme::FS_BODY,
                                 theme::INK,
                                 FontWeight::SEMI_BOLD,
                             ),
@@ -4310,7 +4319,8 @@ impl Root {
                                         "WebView2 initialization has not completed (known issue #1). \
                                          Use Open in browser to view this artifact.",
                                     )
-                                    .font_size(13.0)
+                                    .font_family(theme::FONT_UI)
+                                    .font_size(theme::FS_CAPTION)
                                     .foreground(theme::INK_SOFT)
                                     .text_wrapping(TextWrapping::Wrap)
                                     .text_alignment(TextAlignment::Center),
@@ -4322,7 +4332,7 @@ impl Root {
                                         globe,
                                         theme::text(
                                             "Open in browser",
-                                            13.0,
+                                            theme::FS_BODY,
                                             theme::ACCENT_INK,
                                             FontWeight::SEMI_BOLD,
                                         ),
@@ -4347,7 +4357,7 @@ impl Root {
             .map(|(i, (label, _))| {
                 View::from(
                     Button::new()
-                        .content(theme::text(*label, 14.0, theme::INK, FontWeight::MEDIUM))
+                        .content(theme::text(*label, theme::FS_BODY, theme::INK, FontWeight::MEDIUM))
                         .padding(Thickness::new(16.0, 10.0, 16.0, 10.0))
                         .horizontal_alignment(HorizontalAlignment::Stretch)
                         .resource_overrides(theme::secondary_resources())
@@ -4365,7 +4375,7 @@ impl Root {
                         theme::strong("Start a new chat"),
                         theme::text(
                             "Send a message, or pick a suggestion to prefill the composer:",
-                            13.0,
+                            theme::FS_CAPTION,
                             theme::INK_MUTED,
                             FontWeight::NORMAL,
                         ),
@@ -4399,7 +4409,8 @@ impl Root {
                 vec![View::from(
                     TextBlock::new()
                         .text("Send a message to start chatting.")
-                        .font_size(14.0)
+                        .font_family(theme::FONT_UI)
+                        .font_size(theme::FS_BODY)
                         .foreground(theme::INK_MUTED)
                         .horizontal_alignment(HorizontalAlignment::Center)
                         .margin(Thickness::uniform(theme::SP_40)),
@@ -4413,7 +4424,7 @@ impl Root {
 
         let send_button = if self.generating {
             theme::secondary_button(
-                theme::text("Stop", 14.0, theme::INK, FontWeight::BOLD),
+                theme::text("Stop", theme::FS_BODY, theme::INK, FontWeight::SEMI_BOLD),
                 context.message(Msg::Stop),
             )
         } else {
@@ -4428,7 +4439,7 @@ impl Root {
                                 .foreground(theme::ACCENT_INK)
                                 .vertical_alignment(VerticalAlignment::Center),
                         ),
-                        theme::text("Send", 14.0, theme::ACCENT_INK, FontWeight::BOLD),
+                        theme::text("Send", theme::FS_BODY, theme::ACCENT_INK, FontWeight::SEMI_BOLD),
                     ],
                 ),
                 context.message(Msg::Send),
@@ -4562,7 +4573,8 @@ impl Root {
                     .content(View::from(
                         TextBlock::new()
                             .text(m.content.clone())
-                            .font_size(15.0)
+                            .font_family(theme::FONT_UI)
+                            .font_size(theme::FS_BODY)
                             .foreground(theme::ACCENT_INK)
                             .text_wrapping(TextWrapping::Wrap)
                             .is_text_selection_enabled(true),
@@ -4596,7 +4608,7 @@ impl Root {
                     continue;
                 }
                 PlannedBlock::Hint(text) => {
-                    blocks.push(theme::text(text, 15.0, theme::INK_MUTED, FontWeight::NORMAL));
+                    blocks.push(theme::text(text, theme::FS_BODY, theme::INK_MUTED, FontWeight::NORMAL));
                     continue;
                 }
                 PlannedBlock::Markdown(b) => b,
@@ -4649,6 +4661,9 @@ impl Root {
                     View::from(
                         RichTextBlock::new()
                             .paragraphs(rich)
+                            // Issue #75 ruling A: `size` is theme::MD_H1/H2/H3
+                            // from markdown.rs — named content-typography
+                            // exceptions, sizes unchanged (20/18/16).
                             .font_size(size)
                             .text_wrapping(TextWrapping::Wrap)
                             .is_text_selection_enabled(!has_link),
@@ -4657,14 +4672,16 @@ impl Root {
                 Block::Code(c) => {
                     // Issue #58: card with a header row — language badge on
                     // the left, Copy button on the right — over the dark
-                    // Consolas body. The copy text travels in the message so
-                    // the clipboard side effect stays in `update`.
+                    // Cascadia Code body (issue #75: was Consolas). The copy
+                    // text travels in the message so the clipboard side
+                    // effect stays in `update`.
                     let badge = if c.lang.is_empty() {
                         // Neutral badge for a fence without a language.
                         View::from(
                             TextBlock::new()
                                 .text(c.badge_label())
-                                .font_size(11.0)
+                                .font_family(theme::FONT_UI)
+                                .font_size(theme::FS_CAPTION)
                                 .foreground(theme::INK_MUTED)
                                 .font_weight(FontWeight::SEMI_BOLD)
                                 .vertical_alignment(VerticalAlignment::Center),
@@ -4684,15 +4701,15 @@ impl Root {
                                 .vertical_alignment(VerticalAlignment::Center)
                                 .content(theme::text(
                                     c.badge_label(),
-                                    11.0,
+                                    theme::FS_CAPTION,
                                     theme::ACCENT_TEXT,
-                                    FontWeight::BOLD,
+                                    FontWeight::SEMI_BOLD,
                                 )),
                         )
                     };
                     let code = c.code.clone();
                     let copy = theme::secondary_button(
-                        theme::text("Copy", 12.0, theme::INK, FontWeight::SEMI_BOLD),
+                        theme::text("Copy", theme::FS_CAPTION, theme::INK, FontWeight::SEMI_BOLD),
                         context.callback(move |()| Msg::CopyCode(code.clone())),
                     );
                     View::from(
@@ -4732,8 +4749,8 @@ impl Root {
                                             .content(View::from(
                                                 TextBlock::new()
                                                     .text(c.code)
-                                                    .font_family("Consolas")
-                                                    .font_size(12.5)
+                                                    .font_family(theme::FONT_CODE)
+                                                    .font_size(theme::FS_CODE)
                                                     .foreground(Color::rgb(0xe6, 0xe9, 0xec))
                                                     .text_wrapping(TextWrapping::Wrap),
                                             )),
@@ -4745,7 +4762,8 @@ impl Root {
                 Block::Table(t) => {
                     // Issue #57: monospace aligned grid (the rendering spike
                     // picked this over stacked label:value rows; see the
-                    // spike notes). One Consolas TextBlock per row — the
+                    // spike notes). One Cascadia Code TextBlock per row
+                    // (issue #75: was Consolas) — the
                     // header bold, a box-drawing rule under it, body rows
                     // regular. Wrap stays on: a row over the column cap
                     // wraps with misaligned continuation lines rather than
@@ -4755,12 +4773,18 @@ impl Root {
                     let row = |text: String, bold: bool, color: Color| {
                         let mut tb = TextBlock::new()
                             .text(text)
-                            .font_family("Consolas")
-                            .font_size(12.5)
+                            .font_family(theme::FONT_CODE)
+                            .font_size(theme::FS_CODE)
                             .foreground(color)
                             .text_wrapping(TextWrapping::Wrap)
                             .is_text_selection_enabled(true);
                         if bold {
+                            // Issue #75 ruling C: BOLD kept as a documented
+                            // exception at code-emphasis sites — Cascadia Code
+                            // registers only Regular here, so SEMI_BOLD would
+                            // likely render plain Regular (losing emphasis)
+                            // while BOLD renders faux-bold. QA verifies the
+                            // rendering in phase 2.
                             tb = tb.font_weight(FontWeight::BOLD);
                         }
                         View::from(tb)
@@ -4819,7 +4843,8 @@ impl Root {
             View::from(
                 TextBlock::new()
                     .text(text)
-                    .font_size(11.5)
+                    .font_family(theme::FONT_UI)
+                    .font_size(theme::FS_CAPTION)
                     .foreground(theme::INK_MUTED)
                     .margin(Thickness::new(theme::SP_8, theme::SP_4, 0.0, 0.0)),
             )
@@ -4834,13 +4859,14 @@ impl Root {
                 let mut row = vec![View::from(
                     TextBlock::new()
                         .text(incomplete_caption())
-                        .font_size(11.5)
+                        .font_family(theme::FONT_UI)
+                        .font_size(theme::FS_CAPTION)
                         .foreground(theme::INK_MUTED)
                         .vertical_alignment(VerticalAlignment::Center),
                 )];
                 if retry_offered(self.generating, self.waiting, self.messages.len(), index, m) {
                     row.push(theme::secondary_button(
-                        theme::text("Retry", 12.0, theme::INK, FontWeight::SEMI_BOLD),
+                        theme::text("Retry", theme::FS_CAPTION, theme::INK, FontWeight::SEMI_BOLD),
                         context.callback(move |()| Msg::Retry(index)),
                     ));
                 }
@@ -4892,7 +4918,7 @@ impl Root {
             Button::new()
                 .content(theme::text(
                     "Copy",
-                    11.5,
+                    theme::FS_CAPTION,
                     theme::INK_MUTED,
                     FontWeight::SEMI_BOLD,
                 ))
@@ -4911,7 +4937,7 @@ impl Root {
                 Button::new()
                     .content(theme::text(
                         "Regenerate",
-                        11.5,
+                        theme::FS_CAPTION,
                         theme::INK_MUTED,
                         FontWeight::SEMI_BOLD,
                     ))
@@ -4957,7 +4983,7 @@ impl Root {
                                 .foreground(theme::INK_MUTED)
                                 .vertical_alignment(VerticalAlignment::Center),
                         ),
-                        theme::text("Thoughts", 12.5, theme::INK_MUTED, FontWeight::SEMI_BOLD),
+                        theme::text("Thoughts", theme::FS_CAPTION, theme::INK_MUTED, FontWeight::SEMI_BOLD),
                     ],
                 ))
                 .padding(Thickness::new(6.0, 3.0, 10.0, 3.0))
@@ -4977,7 +5003,8 @@ impl Root {
                     .content(View::from(
                         TextBlock::new()
                             .text(m.reasoning.clone())
-                            .font_size(12.0)
+                            .font_family(theme::FONT_UI)
+                            .font_size(theme::FS_CAPTION)
                             .foreground(theme::INK_MUTED)
                             .text_wrapping(TextWrapping::Wrap)
                             .is_text_selection_enabled(true),
@@ -5009,9 +5036,9 @@ impl Root {
                 .vertical_alignment(VerticalAlignment::Center)
                 .content(theme::text(
                     artifact.lang.to_uppercase(),
-                    11.0,
+                    theme::FS_CAPTION,
                     theme::ACCENT_TEXT,
-                    FontWeight::BOLD,
+                    FontWeight::SEMI_BOLD,
                 )),
         );
         // Issue #58: artifact cards get a Copy button too, next to Preview,
@@ -5022,7 +5049,7 @@ impl Root {
         let copy = {
             let code = code.clone();
             theme::secondary_button(
-                theme::text("Copy", 13.0, theme::INK, FontWeight::SEMI_BOLD),
+                theme::text("Copy", theme::FS_BODY, theme::INK, FontWeight::SEMI_BOLD),
                 context.callback(move |()| Msg::CopyCode(code.clone())),
             )
         };
@@ -5031,7 +5058,7 @@ impl Root {
                 let title = title.clone();
                 let code = code.clone();
                 theme::secondary_button(
-                    theme::text("Preview", 13.0, theme::INK, FontWeight::SEMI_BOLD),
+                    theme::text("Preview", theme::FS_BODY, theme::INK, FontWeight::SEMI_BOLD),
                     context.callback(move |()| {
                         Msg::PreviewArtifact(title.clone(), code.clone())
                     }),
@@ -5050,7 +5077,7 @@ impl Root {
                                     .foreground(theme::INK)
                                     .vertical_alignment(VerticalAlignment::Center),
                             ),
-                            theme::text("Open", 13.0, theme::INK, FontWeight::SEMI_BOLD),
+                            theme::text("Open", theme::FS_BODY, theme::INK, FontWeight::SEMI_BOLD),
                         ],
                     ),
                     context.callback(move |()| Msg::OpenArtifactInBrowser(code.clone())),
@@ -5081,7 +5108,8 @@ impl Root {
                                 View::from(
                                     TextBlock::new()
                                         .text(artifact.title())
-                                        .font_size(13.0)
+                                        .font_family(theme::FONT_UI)
+                                        .font_size(theme::FS_BODY)
                                         .foreground(theme::INK)
                                         .font_weight(FontWeight::SEMI_BOLD)
                                         .text_trimming(TextTrimming::CharacterEllipsis)
@@ -5103,15 +5131,16 @@ impl Root {
             View::from(
                 TextBlock::new()
                     .text("Model library")
-                    .font_size(30.0)
+                    .font_family(theme::FONT_UI)
+                    .font_size(theme::FS_TITLE)
                     .foreground(theme::INK)
-                    .font_weight(FontWeight::EXTRA_BOLD)
-                    .character_spacing(-30),
+                    .font_weight(FontWeight::SEMI_BOLD),
             ),
             View::from(
                 TextBlock::new()
                     .text("Choose a model to load for chatting, or pick one in the chat header.")
-                    .font_size(14.0)
+                    .font_family(theme::FONT_UI)
+                    .font_size(theme::FS_BODY)
                     .foreground(theme::INK_MUTED)
                     .text_wrapping(TextWrapping::Wrap),
             ),
@@ -5131,7 +5160,8 @@ impl Root {
                 View::from(
                     TextBlock::new()
                         .text(self.engine_models_dir.clone())
-                        .font_size(13.0)
+                        .font_family(theme::FONT_UI)
+                        .font_size(theme::FS_BODY)
                         .foreground(theme::INK)
                         .text_trimming(TextTrimming::CharacterEllipsis),
                 ),
@@ -5141,7 +5171,7 @@ impl Root {
                         self.models.len(),
                         if self.models.len() == 1 { "" } else { "s" }
                     ),
-                    12.0,
+                    theme::FS_CAPTION,
                     theme::INK_MUTED,
                     FontWeight::NORMAL,
                 ),
@@ -5172,7 +5202,7 @@ impl Root {
                                 theme::secondary_button(
                                     theme::text(
                                         "Change folder",
-                                        13.0,
+                                        theme::FS_BODY,
                                         theme::INK,
                                         FontWeight::SEMI_BOLD,
                                     ),
@@ -5205,7 +5235,8 @@ impl Root {
             rows.push(View::from(
                 TextBlock::new()
                     .text("No models found. Put GGUF files in the models folder (Settings).")
-                    .font_size(14.0)
+                    .font_family(theme::FONT_UI)
+                    .font_size(theme::FS_BODY)
                     .foreground(theme::INK_MUTED)
                     .text_wrapping(TextWrapping::Wrap)
                     .padding(Thickness::uniform(theme::SP_20)),
@@ -5242,9 +5273,13 @@ impl Root {
                 .content(View::from(
                     TextBlock::new()
                         .text(initial)
-                        .font_size(16.0)
+                        .font_family(theme::FONT_UI)
+                        // Issue #75 ruling B: the avatar initial is a text
+                        // LETTER, not a glyph — in scope: 16 BOLD -> Body
+                        // Strong (FS_BODY 14 semibold).
+                        .font_size(theme::FS_BODY)
                         .foreground(theme::ACCENT_TEXT)
-                        .font_weight(FontWeight::BOLD)
+                        .font_weight(FontWeight::SEMI_BOLD)
                         .horizontal_alignment(HorizontalAlignment::Center)
                         .vertical_alignment(VerticalAlignment::Center),
                 )),
@@ -5255,7 +5290,8 @@ impl Root {
                 View::from(
                     TextBlock::new()
                         .text(title)
-                        .font_size(14.0)
+                        .font_family(theme::FONT_UI)
+                        .font_size(theme::FS_BODY)
                         .foreground(theme::INK)
                         .font_weight(FontWeight::SEMI_BOLD)
                         .text_trimming(TextTrimming::CharacterEllipsis),
@@ -5263,7 +5299,8 @@ impl Root {
                 View::from(
                     TextBlock::new()
                         .text(self.engine_models_dir.clone())
-                        .font_size(12.0)
+                        .font_family(theme::FONT_UI)
+                        .font_size(theme::FS_CAPTION)
                         .foreground(theme::INK_MUTED)
                         .text_trimming(TextTrimming::CharacterEllipsis),
                 ),
@@ -5291,13 +5328,13 @@ impl Root {
                                 theme::SP_8,
                                 vec![
                                     theme::dot(theme::ACCENT, theme::SP_8),
-                                    theme::text("Loaded", 13.0, theme::ACCENT_TEXT, FontWeight::SEMI_BOLD),
+                                    theme::text("Loaded", theme::FS_CAPTION, theme::ACCENT_TEXT, FontWeight::SEMI_BOLD),
                                 ],
                             )),
                     ),
                     View::from(
                         Button::new()
-                            .content(theme::text(label, 14.0, theme::INK, FontWeight::SEMI_BOLD))
+                            .content(theme::text(label, theme::FS_BODY, theme::INK, FontWeight::SEMI_BOLD))
                             // Issue #73: 36->H_CONTROL (standard 32px control
                             // height, matches the secondary_button builder);
                             // 18->SP_16 horizontal padding.
@@ -5318,7 +5355,7 @@ impl Root {
             };
             View::from(
                 Button::new()
-                    .content(theme::text(label, 14.0, theme::ACCENT_INK, FontWeight::BOLD))
+                    .content(theme::text(label, theme::FS_BODY, theme::ACCENT_INK, FontWeight::SEMI_BOLD))
                     // Issue #73: 36->H_CONTROL, 18->SP_16 (same as Unload).
                     .height(theme::H_CONTROL)
                     .padding(Thickness::new(theme::SP_16, 0.0, theme::SP_16, 0.0))
@@ -5375,7 +5412,7 @@ impl Root {
                     theme::SP_4,
                     vec![
                         theme::dot(fit_dot, theme::SP_4),
-                        theme::text(fit_label, 12.0, fit_fg, FontWeight::SEMI_BOLD),
+                        theme::text(fit_label, theme::FS_CAPTION, fit_fg, FontWeight::SEMI_BOLD),
                     ],
                 )),
         )
@@ -5396,7 +5433,7 @@ impl Root {
                         hrow(
                             theme::SP_8,
                             vec![
-                                theme::text(size, 13.0, theme::INK_SOFT, FontWeight::SEMI_BOLD),
+                                theme::text(size, theme::FS_CAPTION, theme::INK_SOFT, FontWeight::SEMI_BOLD),
                                 fit_badge,
                             ],
                         ),
@@ -5496,7 +5533,8 @@ impl Root {
             View::from(
                 TextBlock::new()
                     .text(message)
-                    .font_size(13.0)
+                    .font_family(theme::FONT_UI)
+                    .font_size(theme::FS_BODY)
                     .foreground(theme::INK)
                     .text_wrapping(TextWrapping::Wrap)
                     .vertical_alignment(VerticalAlignment::Center),
@@ -5506,7 +5544,7 @@ impl Root {
         let action = if restart_offered {
             cell(
                 theme::secondary_button(
-                    theme::text("Restart engine", 13.0, theme::INK, FontWeight::SEMI_BOLD),
+                    theme::text("Restart engine", theme::FS_BODY, theme::INK, FontWeight::SEMI_BOLD),
                     context.message(Msg::RestartEngine),
                 ),
                 1,
@@ -5540,7 +5578,7 @@ impl Root {
                 .corner_radius(CornerRadius::uniform(6.0))
                 .padding(Thickness::new(8.0, 3.0, 8.0, 3.0))
                 .vertical_alignment(VerticalAlignment::Center)
-                .content(theme::text("stale", 11.0, theme::WARN, FontWeight::BOLD)),
+                .content(theme::text("stale", theme::FS_CAPTION, theme::WARN, FontWeight::SEMI_BOLD)),
         )
     }
 
@@ -5555,7 +5593,7 @@ impl Root {
                 .corner_radius(CornerRadius::uniform(6.0))
                 .padding(Thickness::new(8.0, 3.0, 8.0, 3.0))
                 .vertical_alignment(VerticalAlignment::Center)
-                .content(theme::text("Unsaved changes", 11.0, theme::WARN, FontWeight::BOLD)),
+                .content(theme::text("Unsaved changes", theme::FS_CAPTION, theme::WARN, FontWeight::SEMI_BOLD)),
         )
     }
 
@@ -5571,7 +5609,7 @@ impl Root {
                 .corner_radius(CornerRadius::uniform(6.0))
                 .padding(Thickness::new(8.0, 3.0, 8.0, 3.0))
                 .vertical_alignment(VerticalAlignment::Center)
-                .content(theme::text("paused", 11.0, theme::ACCENT_TEXT, FontWeight::BOLD)),
+                .content(theme::text("paused", theme::FS_CAPTION, theme::ACCENT_TEXT, FontWeight::SEMI_BOLD)),
         )
     }
 
@@ -5585,7 +5623,7 @@ impl Root {
             let selected = ms == cadence;
             let label = theme::text(
                 cadence_label(ms),
-                13.0,
+                theme::FS_BODY,
                 if selected { theme::ACCENT_INK } else { theme::INK },
                 FontWeight::SEMI_BOLD,
             );
@@ -5599,7 +5637,7 @@ impl Root {
         row.push(theme::secondary_button(
             theme::text(
                 if self.paused { "Resume" } else { "Pause" },
-                13.0,
+                theme::FS_BODY,
                 theme::INK,
                 FontWeight::SEMI_BOLD,
             ),
@@ -5622,14 +5660,15 @@ impl Root {
                 View::from(
                     TextBlock::new()
                         .text("The engine is not running, so there are no live readings.")
-                        .font_size(13.0)
+                        .font_family(theme::FONT_UI)
+                        .font_size(theme::FS_CAPTION)
                         .foreground(theme::INK_MUTED)
                         .text_wrapping(TextWrapping::Wrap),
                 ),
                 hrow(
                     0.0,
                     vec![theme::primary_button(
-                        theme::text("Restart engine", 14.0, theme::ACCENT_INK, FontWeight::BOLD),
+                        theme::text("Restart engine", theme::FS_BODY, theme::ACCENT_INK, FontWeight::SEMI_BOLD),
                         context.message(Msg::RestartEngine),
                     )],
                 ),
@@ -5650,7 +5689,7 @@ impl Root {
                         .width(20.0)
                         .height(20.0),
                 ),
-                theme::text("Starting the engine…", 14.0, theme::INK_MUTED, FontWeight::MEDIUM),
+                theme::text("Starting the engine…", theme::FS_BODY, theme::INK_MUTED, FontWeight::MEDIUM),
             ],
         )))
     }
@@ -5682,7 +5721,7 @@ impl Root {
                     6.0,
                     vec![
                         theme::dot(badge_line, 8.0),
-                        theme::text(state, 12.0, badge_ink, FontWeight::SEMI_BOLD),
+                        theme::text(state, theme::FS_CAPTION, badge_ink, FontWeight::SEMI_BOLD),
                     ],
                 )),
         );
@@ -5701,14 +5740,14 @@ impl Root {
             ));
             header.push(theme::text(
                 "loading model…",
-                12.0,
+                theme::FS_CAPTION,
                 theme::WARN,
                 FontWeight::MEDIUM,
             ));
         }
         let model = match s["model"].as_str() {
-            Some(m) if !m.is_empty() => theme::text(m, 20.0, theme::INK, FontWeight::BOLD),
-            _ => theme::text("No model loaded", 20.0, theme::INK_MUTED, FontWeight::SEMI_BOLD),
+            Some(m) if !m.is_empty() => theme::text(m, theme::FS_SUBTITLE, theme::INK, FontWeight::SEMI_BOLD),
+            _ => theme::text("No model loaded", theme::FS_SUBTITLE, theme::INK_MUTED, FontWeight::SEMI_BOLD),
         };
         let backend_device = [s["backend"].as_str().unwrap_or(""), s["device"].as_str().unwrap_or("")]
             .into_iter()
@@ -5737,7 +5776,7 @@ impl Root {
         if s["unloaded"].as_bool().unwrap_or(false) {
             rows.push(theme::text(
                 "auto-unloaded — the next chat request loads the model again",
-                12.0,
+                theme::FS_CAPTION,
                 theme::WARN,
                 FontWeight::MEDIUM,
             ));
@@ -5764,8 +5803,8 @@ impl Root {
         Some(View::from(
             TextBlock::new()
                 .text(history::sparkline(&values, SPARKLINE_COLUMNS))
-                .font_family("Consolas")
-                .font_size(14.0)
+                .font_family(theme::FONT_CODE)
+                .font_size(theme::FS_BODY)
                 .foreground(theme::ACCENT_TEXT),
         ))
     }
@@ -5809,7 +5848,7 @@ impl Root {
                 ];
                 for (c, v) in values.iter().enumerate() {
                     cells.push(cell_at(
-                        theme::text(v, 13.0, theme::INK_SOFT, FontWeight::NORMAL),
+                        theme::text(v, theme::FS_CAPTION, theme::INK_SOFT, FontWeight::NORMAL),
                         (r + 1) as i32,
                         c as i32,
                     ));
@@ -5850,15 +5889,16 @@ impl Root {
             View::from(
                 TextBlock::new()
                     .text("System activity")
-                    .font_size(30.0)
+                    .font_family(theme::FONT_UI)
+                    .font_size(theme::FS_TITLE)
                     .foreground(theme::INK)
-                    .font_weight(FontWeight::EXTRA_BOLD)
-                    .character_spacing(-30),
+                    .font_weight(FontWeight::SEMI_BOLD),
             ),
             View::from(
                 TextBlock::new()
                     .text(subtitle)
-                    .font_size(14.0)
+                    .font_family(theme::FONT_UI)
+                    .font_size(theme::FS_BODY)
                     .foreground(theme::INK_MUTED),
             ),
         ];
@@ -5910,11 +5950,13 @@ impl Root {
                     label_row,
                     theme::text(
                         value,
-                        26.0,
+                        // Issue #75: 26 BLACK -> Subtitle 20 semibold; the
+                        // page Title (28) stays strictly above hero values.
+                        theme::FS_SUBTITLE,
                         if stats_stale { theme::INK_MUTED } else { theme::INK },
-                        FontWeight::BLACK,
+                        FontWeight::SEMI_BOLD,
                     ),
-                    theme::text(sub, 12.0, theme::INK_MUTED, FontWeight::NORMAL),
+                    theme::text(sub, theme::FS_CAPTION, theme::INK_MUTED, FontWeight::NORMAL),
                 ];
                 // Issue #17: sparkline of the metric over the history window.
                 if let Some(m) = metric {
@@ -5972,7 +6014,7 @@ impl Root {
                     ),
                     theme::text(
                         "Waiting for the first stats poll…",
-                        14.0,
+                        theme::FS_BODY,
                         theme::INK_MUTED,
                         FontWeight::MEDIUM,
                     ),
@@ -6030,7 +6072,7 @@ impl Root {
                     ];
                     for (c, v) in values.iter().enumerate() {
                         cells.push(cell_at(
-                            theme::text(v, 13.0, theme::INK_SOFT, FontWeight::NORMAL),
+                            theme::text(v, theme::FS_CAPTION, theme::INK_SOFT, FontWeight::NORMAL),
                             (r + 1) as i32,
                             c as i32,
                         ));
@@ -6061,7 +6103,7 @@ impl Root {
                         format!("Show all {}", rows.len())
                     };
                     recent.push(theme::secondary_button(
-                        theme::text(label, 13.0, theme::INK, FontWeight::SEMI_BOLD),
+                        theme::text(label, theme::FS_BODY, theme::INK, FontWeight::SEMI_BOLD),
                         context.message(Msg::ToggleRecentAll),
                     ));
                 }
@@ -6140,7 +6182,7 @@ impl Root {
                                         .foreground(theme::INK_MUTED)
                                         .vertical_alignment(VerticalAlignment::Center),
                                 ),
-                                theme::text("Engine log", 13.0, theme::INK_SOFT, FontWeight::SEMI_BOLD),
+                                theme::text("Engine log", theme::FS_CAPTION, theme::INK_SOFT, FontWeight::SEMI_BOLD),
                             ],
                         ))
                         .padding(Thickness::new(theme::SP_8, theme::SP_4, theme::SP_8, theme::SP_4))
@@ -6166,7 +6208,8 @@ impl Root {
     }
 
     /// Issue #90: the drawer's engine-log panel — a fixed-height pane with
-    /// the newest [`LOG_TAIL`] log lines in Consolas. Auto-scrolls to the
+    /// the newest [`LOG_TAIL`] log lines in Cascadia Code (issue #75: was
+    /// Consolas). Auto-scrolls to the
     /// newest line while the user stays at the bottom and pins when they
     /// scroll up (the #53 ScrollView + ElementRef pattern, this pane's own
     /// TranscriptScroll). DECISION: lines matching an error marker render
@@ -6177,7 +6220,8 @@ impl Root {
             Some(text) => View::from(
                 TextBlock::new()
                     .text(text)
-                    .font_size(13.0)
+                    .font_family(theme::FONT_UI)
+                    .font_size(theme::FS_CAPTION)
                     .foreground(theme::INK_MUTED)
                     .padding(Thickness::new(theme::SP_16, theme::SP_12, theme::SP_16, theme::SP_12)),
             ),
@@ -6189,9 +6233,14 @@ impl Root {
                         View::from(
                             TextBlock::new()
                                 .text(line.clone())
-                                .font_family("Consolas")
-                                .font_size(12.0)
+                                .font_family(theme::FONT_CODE)
+                                .font_size(theme::FS_CAPTION)
                                 .foreground(if error { theme::DANGER } else { theme::INK_SOFT })
+                                // Issue #75 ruling C: BOLD kept as a documented
+                                // exception at code-emphasis sites (Cascadia
+                                // Regular-only; SEMI_BOLD would likely render
+                                // plain Regular). QA verifies faux-bold in
+                                // phase 2; error-line emphasis is functional.
                                 .font_weight(if error { FontWeight::BOLD } else { FontWeight::NORMAL })
                                 .text_wrapping(TextWrapping::Wrap)
                                 .is_text_selection_enabled(true),
@@ -6257,7 +6306,7 @@ impl Root {
             vstack(
                 theme::SP_8,
                 vec![
-                    theme::text(label, 13.0, theme::INK_SOFT, FontWeight::MEDIUM),
+                    theme::text(label, theme::FS_CAPTION, theme::INK_SOFT, FontWeight::MEDIUM),
                     control,
                 ],
             )
@@ -6269,9 +6318,9 @@ impl Root {
             theme::primary_button(
                 theme::text(
                     "Save settings",
-                    14.0,
+                    theme::FS_BODY,
                     theme::ACCENT_INK,
-                    FontWeight::BOLD,
+                    FontWeight::SEMI_BOLD,
                 ),
                 context.message(Msg::SaveSettings),
             ),
@@ -6282,14 +6331,14 @@ impl Root {
         actions.push(theme::secondary_button(
             theme::text(
                 "Reset to defaults",
-                14.0,
+                theme::FS_BODY,
                 theme::INK,
                 FontWeight::SEMI_BOLD,
             ),
             context.message(Msg::ResetSettings),
         ));
         actions.push(theme::secondary_button(
-            theme::text("Restart engine", 14.0, theme::INK, FontWeight::SEMI_BOLD),
+            theme::text("Restart engine", theme::FS_BODY, theme::INK, FontWeight::SEMI_BOLD),
             context.message(Msg::RestartEngine),
         ));
 
@@ -6351,7 +6400,8 @@ impl Root {
         let note = View::from(
             TextBlock::new()
                 .text("Engine changes (folder, flags, HIP path) apply on Restart engine. Chat options apply to the next message.")
-                .font_size(13.0)
+                .font_family(theme::FONT_UI)
+                .font_size(theme::FS_CAPTION)
                 .foreground(theme::INK_MUTED)
                 .text_wrapping(TextWrapping::Wrap),
         );
@@ -6359,10 +6409,10 @@ impl Root {
             View::from(
                 TextBlock::new()
                     .text("Preferences")
-                    .font_size(30.0)
+                    .font_family(theme::FONT_UI)
+                    .font_size(theme::FS_TITLE)
                     .foreground(theme::INK)
-                    .font_weight(FontWeight::EXTRA_BOLD)
-                    .character_spacing(-30),
+                    .font_weight(FontWeight::SEMI_BOLD),
             ),
             View::from(engine_card),
             View::from(chat_card),
@@ -6406,6 +6456,7 @@ impl Root {
                     .content(View::from(
                         TextBlock::new()
                             .text(format!("“{title}” will be deleted from this computer."))
+                            .font_family(theme::FONT_UI)
                             .text_wrapping(TextWrapping::Wrap),
                     ))
                     .primary_button_text("Delete")
@@ -6424,6 +6475,7 @@ impl Root {
                     .content(View::from(
                         TextBlock::new()
                             .text(format!("“{title}” will be unloaded from the engine. The conversation stays on this computer."))
+                            .font_family(theme::FONT_UI)
                             .text_wrapping(TextWrapping::Wrap),
                     ))
                     .primary_button_text("Unload")
