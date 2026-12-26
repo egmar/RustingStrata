@@ -3736,15 +3736,21 @@ impl Root {
     /// Sidebar-local header block. Issue #110 / epic #103, review-cycle-2
     /// ruling 2: the full-width in-client top bar (#105) is removed and the
     /// content view takes the full right side, full height below the OS title
-    /// bar. The sidebar hide/show toggle and the chat search toggle move into
+    /// bar. The sidebar hide/show toggle and the chat search toggle live in
     /// ONE block on the sidebar's top row — toggle leftmost — spanning the
-    /// sidebar width only. Msg wiring and automation_name values are unchanged
-    /// ("Toggle sidebar" / "Search chats"); back/forward icons stay deferred.
-    /// Explicit automation_name (issue #90 pattern): icon-only content
-    /// propagates no UIA name, and the actions must stay UIA reachable.
-    /// Rail mode (72px): both 32px buttons stay side by side, horizontally
-    /// centered (32 + SP_4 + 32 = 68 <= 72), so the toggle remains reachable
-    /// and search stays toggleable while collapsed.
+    /// sidebar width only. Issue #111 (review-cycle-3 ruling, revises the
+    /// #110 styling): the block is a COMPACT ICON ROW — the SP_64 band and
+    /// the bottom hairline are removed; height is content-driven (the sidebar
+    /// Grid's row 0 is Auto): H_CONTROL (32) + SP_4 top + SP_4 bottom = 40px
+    /// in both modes, so content begins immediately below. Msg wiring and
+    /// automation_name values are unchanged ("Toggle sidebar" / "Search
+    /// chats"); back/forward icons stay deferred. Explicit automation_name
+    /// (issue #90 pattern): icon-only content propagates no UIA name, and the
+    /// actions must stay UIA reachable. Rail mode (72px): both 32px buttons
+    /// stay side by side, horizontally centered (32 + SP_4 + 32 = 68 <= 72),
+    /// so the toggle remains reachable and search stays toggleable while
+    /// collapsed; rail padding is vertical-only — horizontal padding would
+    /// need 76 > 72 and clip the buttons.
     fn sidebar_header(&self, context: &mut ViewContext<Self>) -> View {
         let rail = !self.sidebar_open;
         let pane_button = View::from(
@@ -3775,15 +3781,14 @@ impl Root {
                 .automation_name("Search chats")
                 .on_click(context.message(Msg::ToggleChatSearch)),
         );
+        // Issue #111: no band, no hairline — the Border only carries padding.
+        // Height is content-driven (Auto row): H_CONTROL + SP_4 + SP_4 = 40px.
         View::from(
             Border::new()
-                .border_brush(theme::LINE)
-                .border_thickness(Thickness::new(0.0, 0.0, 0.0, theme::HAIRLINE))
-                .height(theme::SP_64)
                 .padding(if rail {
-                    Thickness::uniform(0.0)
+                    Thickness::new(0.0, theme::SP_4, 0.0, theme::SP_4)
                 } else {
-                    Thickness::new(theme::SP_12, 0.0, theme::SP_12, 0.0)
+                    Thickness::new(theme::SP_12, theme::SP_4, theme::SP_12, theme::SP_4)
                 })
                 .content(View::from(
                     Grid::new()
