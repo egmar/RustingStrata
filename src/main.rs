@@ -1501,6 +1501,23 @@ impl Engine {
                     GpuModel::load_split_from(m, bk.take().unwrap(), self.ctx, self.chunk(), &margins, split.as_deref(), k, ns, auto, start)
                 };
                 match loaded {
+                    // The prefill scratch grows with the chunk: when the default or calibrated chunk runs VRAM out or
+                    // leaves it under the margin, halve it (down to 512) and load again on freshly opened devices.
+                    Err(e) if auto_chunk && vram_short(&e) => {
+                        let mut retried = false;
+                        if let Some((min, max)) = auto.as_mut() {
+                            let next = ((*max / 2) / 256 * 256).max(*min);
+                            if next < *max {
+                                say!("prefill buffer for {max} tokens leaves too little VRAM, loading again with {next} (STRATA_CHUNK_MAX bounds it): {e:#}");
+                                *max = next;
+                                retried = true;
+                            }
+                        }
+                        if !retried && self.load_chunk(m, ns) > 512 {
+                            let half = self.load_chunk(m, ns) / 2;
+                            say!("prefill chunk {} leaves too little VRAM, loading again with {half} (--chunk sets it)", self.load_chunk(m, ns));
+                            self.chunk = Some(ChunkArg::Fixed(half));
+                            auto = None;
                             retried = true;
                         }
                         if !retried { break Err(e).context(LOAD_HINT)? }
