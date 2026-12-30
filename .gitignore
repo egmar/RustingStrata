@@ -12,3 +12,4 @@
 /DeepSeekAndGLMOptimizePlan.md
 __pycache__/
 *.gpu
+/ui/target/
